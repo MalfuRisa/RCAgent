@@ -42,13 +42,18 @@ class ReplayChecks(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def recorded_sources(self, baseline):
+        if not baseline.exists():
+            self.skipTest("PRD46 replay requires a local recording archive")
+        return load_replay_sources(baseline)
+
     def test_simple_direct_is_evidence_ready_with_two_planner_rounds(self):
         result = replay_case(
             "simple",
             SIMPLE_GRAPH / "input.json",
             self.root / "simple" / "graph",
             simple_script(),
-            sources=load_replay_sources(SIMPLE_GRAPH),
+            sources=self.recorded_sources(SIMPLE_GRAPH),
             baseline=SIMPLE_GRAPH,
         )
         report = result["final_report"]
@@ -79,7 +84,7 @@ class ReplayChecks(unittest.TestCase):
             R6_GRAPH / "input.json",
             self.root / "investigation" / "graph",
             investigation_script(True),
-            sources=load_replay_sources(R6_GRAPH),
+            sources=self.recorded_sources(R6_GRAPH),
             baseline=R6_GRAPH,
         )
         report = result["final_report"]
@@ -123,7 +128,7 @@ class ReplayChecks(unittest.TestCase):
             self.root / "missing" / "graph",
             investigation_script(False),
             deadline=time.time() + 15.0,
-            sources=load_replay_sources(R6_GRAPH),
+            sources=self.recorded_sources(R6_GRAPH),
             baseline=R6_GRAPH,
         )
         report = result["final_report"]

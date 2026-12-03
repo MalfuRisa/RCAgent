@@ -1,4 +1,4 @@
-"""RCAgent product graph."""
+"""Shared RCAgent entry point for CLI, Web, and LangGraph Studio."""
 from workflow.investigation import build_investigation_graph
 
 

@@ -1,12 +1,20 @@
 # PRD50 内网联调
 
+## 本机配置
+
+首次配置时，将 [联调清单示例](manifest.example.json) 复制为同目录的 `manifest.json`。填入本机的 WSL 发行版、已安装依赖的 Python 3.13、Node 路径、Querier 与 Controller 地址，以及两套 MCP 的服务名称和版本。Windows Web 启动器也读取这份清单。
+
+运行 PRD50 对照实验时，准备 `prepared` 指向的本机制品目录。根据 [双路径样例](cases/path.example.json) 与 [开放题样例](cases/open.example.json) 生成 `cases/path.json` 和 `cases/open.json`。把对象、路径和绝对时间窗改成实际可查询的值，并与清单中的 `reference` 对齐。两道题使用相同时间窗。清单和实际题面由各工作区通过 Git 忽略规则保存在本机。
+
+## 运行与结果
+
 切到内网后，在仓库根目录的 PowerShell 执行。
 
 ```powershell
 & ./local_testing/run_intranet_acceptance.ps1
 ```
 
-脚本使用 WSL `KylinUbuntu` 中已备好的 Python 3.13 和 Node。它先校验冻结的 PRD46、输入和 HTTP 产物，并把本次工作树的产品代码冻结到新批次。双路径和开放题各跑 PRD46、PRD50 一次，两版共用模型、时间窗、HTTP MCP 和运行预算。双路径输入沿用 11 月 24 日原题，开放题只给调查目标、客户端和绝对窗。预检先从 rd2 Querier 取独立原值，再验证业务 MCP 的返回，评分依据单独存放。
+脚本使用清单所选 WSL 环境的 Python 3.13 和 Node。它先校验冻结的 PRD46、输入和 HTTP 产物，并把本次工作树的产品代码冻结到新批次。双路径和开放题各跑 PRD46、PRD50 一次，两版共用模型、时间窗、HTTP MCP 和运行预算。双路径题要求对照两条路径，开放题使用调查目标、客户端和绝对窗。预检先从 rd2 Querier 取独立原值，再验证业务 MCP 的返回，评分依据单独存放。
 
 默认模型是清单所列的本机权重，由 WSL 内仅侦听回环的模型服务加载。运行阶段使用现有本机文件。若已有允许处理本批数据的内网兼容模型，可在 Git 忽略的 `var/prd50-prepared/model.env` 配置它。字段使用现有命名。
 

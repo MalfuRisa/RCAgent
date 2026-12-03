@@ -19,10 +19,6 @@ ENTRY_POINTS = (
     "local_testing.replay_prd50", "local_testing.replay_prd56",
     "local_testing.replay_multiturn", "local_testing.replay_multiturn_edges",
 )
-RETAINED_TESTS = tuple(
-    f"local_testing.tests.{name}"
-    for name in ("test_core_investigation", "test_incident_turns", "test_prd46_evidence_ready")
-)
 
 
 def module_name(path):
@@ -57,13 +53,13 @@ def imports(path, module, available):
                 yield resolve_name(value, package) if value.startswith(".") else value
 
 
-def scan(root, *, prune_plan=False):
+def scan(root):
     paths = [root / "graph.py"]
     for package in sorted(LOCAL - {"graph"}):
         paths.extend((root / package).rglob("*.py"))
     modules = {module_name(path.relative_to(root)): path for path in paths if path.is_file()}
     available = set().union(*(module_parents(name) for name in modules))
-    tests = RETAINED_TESTS if prune_plan else tuple(
+    tests = tuple(
         name for name in modules if name.startswith("local_testing.tests.test_")
     )
     roots = set(ENTRY_POINTS + tests + ("local_testing.check_core_imports",))
@@ -97,10 +93,9 @@ def scan(root, *, prune_plan=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prune-plan", action="store_true", help="Use the tests retained by the cleanup")
     parser.add_argument("--json", type=Path, help="Save module paths and missing imports for review")
     args = parser.parse_args()
-    result = scan(Path(__file__).resolve().parents[1], prune_plan=args.prune_plan)
+    result = scan(Path(__file__).resolve().parents[1])
     if args.json:
         args.json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     dead = result["unreachable_core"]
@@ -108,10 +103,9 @@ def main():
     print(f"Core modules: {result['core_module_count']}; unreachable: {len(dead)}; missing local imports: {len(missing)}")
     for item in missing:
         print(item)
-    if not args.prune_plan:
-        for item in dead:
-            print(item)
-    return not missing and (args.prune_plan or not dead)
+    for item in dead:
+        print(item)
+    return not missing and not dead
 
 
 if __name__ == "__main__":

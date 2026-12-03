@@ -7,11 +7,10 @@ const { createInterface } = require("node:readline");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const repo = path.dirname(__dirname);
-const manifest = JSON.parse(readFileSync(path.join(repo, "local_testing", "intranet_acceptance", "manifest.json"), "utf8"));
+const manifestFile = path.join(repo, "local_testing", "intranet_acceptance", "manifest.json");
 const origin = "http://127.0.0.1:8765";
 const args = process.argv.slice(2);
 const check = args.includes("--check");
-const wsl = ["-d", manifest.distro, "-u", "root", "--cd", repo, "--exec"];
 
 async function ready() {
     try {
@@ -33,12 +32,14 @@ function openPage() {
 }
 
 async function start() {
+    const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
     if (await ready()) {
         if (!check) openPage();
         else console.log("RCAGENT_WEB_CHECK_OK (running)");
         return;
     }
 
+    const wsl = ["-d", manifest.distro, "-u", "root", "--cd", repo, "--exec"];
     const argv = [...wsl, manifest.python, "-B", "-u", "-m", "frontend.web_app"];
     if (check) argv.push("--check-only");
     const child = spawn("wsl.exe", argv, { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
@@ -92,6 +93,10 @@ async function start() {
 }
 
 start().catch((error) => {
-    console.error("Could not start RCAgent: " + error.message);
+    if (error.code === "ENOENT" && error.path === manifestFile) {
+        console.error("Copy local_testing/intranet_acceptance/manifest.example.json to manifest.json and configure WSL.");
+    } else {
+        console.error("Could not start RCAgent: " + error.message);
+    }
     process.exitCode = 1;
 });

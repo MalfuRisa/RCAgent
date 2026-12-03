@@ -1,0 +1,60 @@
+{
+  "distro": "Ubuntu",
+  "python": "/path/to/rcagent-venv/bin/python",
+  "node": "/usr/bin/node",
+  "prepared": "var/prd50-prepared",
+  "querier": "http://127.0.0.1:9000",
+  "controller": "http://127.0.0.1:9001",
+  "controller_port_forward": null,
+  "client_version": "replace-with-client-version",
+  "mcp_identity": {
+    "native": {
+      "name": "replace-with-native-server-name",
+      "version": "replace-with-native-server-version"
+    },
+    "business": {
+      "name": "replace-with-business-server-name",
+      "version": "replace-with-business-server-version"
+    }
+  },
+  "reference": {
+    "client": "client-a",
+    "servers": {
+      "frontend": "service-a",
+      "operator": "service-b"
+    },
+    "metric": "server_response_time"
+  },
+  "local_model": {
+    "name": "local-model",
+    "context": 8192,
+    "threads": 4
+  },
+  "budgets": {
+    "delivery": 300,
+    "observe": 150,
+    "cli_process_timeout": 330
+  },
+  "cases": {
+    "path": "cases/path.json",
+    "open": "cases/open.json"
+  },
+  "runs": [
+    [
+      "path",
+      "prd46"
+    ],
+    [
+      "path",
+      "prd50"
+    ],
+    [
+      "open",
+      "prd46"
+    ],
+    [
+      "open",
+      "prd50"
+    ]
+  ]
+}

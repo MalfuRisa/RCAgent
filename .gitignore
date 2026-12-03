@@ -8,6 +8,11 @@
 venv/
 .envrc
 
+# Intranet configuration and captured prompts for this workstation
+/local_testing/intranet_acceptance/manifest.json
+/local_testing/intranet_acceptance/cases/open.json
+/local_testing/intranet_acceptance/cases/path.json
+
 # Local run records and data
 var/
 archive/

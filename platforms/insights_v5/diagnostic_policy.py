@@ -18,23 +18,3 @@ NATIVE_READS = frozenset(
         "insights_app_log_detail",
     }
 )
-
-
-class DiagnosticAccessPolicy:
-    discovery = NATIVE_READS
-    role_tools = {
-        "preflight": NATIVE_READS,
-        "worker": NATIVE_READS,
-        "triage": frozenset(),
-        "planner": frozenset(),
-        "supervisor": frozenset(),
-    }
-    published_count = 54
-    missing_prefix = "diagnostic MCP capabilities missing: "
-    denied_message = "read-only diagnostic tool policy denied before MCP send"
-
-    @staticmethod
-    def validate(name, arguments):
-        # Native expression-bearing methods are invoked only by the bounded
-        # catalog builders below; they are never exposed as free native tools.
-        return None

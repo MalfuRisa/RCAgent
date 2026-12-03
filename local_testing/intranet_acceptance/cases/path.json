@@ -1,8 +1,0 @@
-{
-  "incident_text": "请调查北京时间 2026 年 11 月 24 日 08:16–09:16，k8s-10-44-56-107 作为客户端访问 frontend 和 clickhouse-operator-altinity-clickhouse-operator-metrics 的两条路径的普通响应时延。分别给出两条路径各自的最高值在哪一分钟、峰前一分钟、峰值和峰后一分钟各是多少。前端路径达到最高值时，另一条路径比上一分钟升了还是降了？从这个小时看是短时尖峰还是持续高位？请用一段话回答。",
-  "query_window": {
-    "start_time": 1795479360,
-    "end_time": 1795482960
-  },
-  "review_mode": "program"
-}
