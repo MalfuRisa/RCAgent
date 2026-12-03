@@ -45,6 +45,7 @@ class CloseoutMaterial:
     facts: list = field(default_factory=list)
     coverage: list = field(default_factory=list)
     gaps: list = field(default_factory=list)
+    relation: dict | None = None
 
     @property
     def source_ids(self):
@@ -59,6 +60,10 @@ class CloseoutMaterial:
         if self.window:
             start, end = self.window["start"], self.window["end"]
             lines.append(f"北京时间 {clock(start, '%Y-%m-%d %H:%M')}–{clock(end, '%H:%M')}（{start}–{end}）")
+        if self.relation:
+            anchor, target = self.relation["anchor"], self.relation["target"]
+            lines.append("本轮指代已核验：" + self.relation["text"])
+            lines.extend(f"原文 {ref['source_id']} {ref['pointer']}" for ref in (anchor, target))
         for title, items in (("已核实事实", self.facts), ("返回范围", self.coverage), ("仍缺的证据", self.gaps)):
             if items:
                 lines.append(title + "：")
@@ -68,6 +73,12 @@ class CloseoutMaterial:
 
     def compose(self, model_text):
         text = " ".join(str(model_text or "").split())
+        if self.kind == "incident_series":
+            facts = [item.text for item in self.facts + self.coverage + self.gaps]
+            # Copying a checked sentence may change the order. The evidence
+            # already supplies every required number, unit and named path.
+            model_order = [sentence for sentence in self.sentences(text) if sentence in facts]
+            return " ".join(dict.fromkeys(model_order + facts))
         parts = [text] if text else []
         original = compact_text(text)
         for fact in self.facts + self.coverage + self.gaps:
@@ -75,6 +86,14 @@ class CloseoutMaterial:
                 continue
             parts.append(fact.text)
         return " ".join(parts)
+
+    @staticmethod
+    def sentences(text):
+        return [sentence.strip() for sentence in re.split(r"(?<=。)\s*", text or "") if sentence.strip()]
+
+    def has_checked_model_sentence(self, text):
+        allowed = {item.text for item in self.facts + self.coverage}
+        return any(sentence in allowed for sentence in self.sentences(text))
 
     def partial(self, reason):
         text = self.compose("")
@@ -86,11 +105,14 @@ class CloseoutMaterial:
             "facts": [fact.__dict__ for fact in self.facts],
             "coverage": [fact.__dict__ for fact in self.coverage],
             "gaps": [fact.__dict__ for fact in self.gaps],
+            "relation": self.relation,
             "source_ids": self.source_ids, "chars": len(self.render()),
         }
 
 
 def build(outputs, question, main_window, readiness):
+    if readiness.material is not None:
+        return readiness.material
     window = {"start": main_window.start, "end": main_window.end} if main_window else None
     material = CloseoutMaterial(question, window, readiness.kind)
     for gap in readiness.gaps:

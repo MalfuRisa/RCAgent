@@ -29,7 +29,7 @@ def compact_history(outputs, window=None):
     return {**history, 'groups': projected, 'groups_shown': len(projected)}
 
 
-def decision_materials(outputs, main_window=None):
+def decision_materials(outputs, main_window=None, *, followups=None):
     """Rebuild one current Planner view from receipts and bounded archived evidence."""
     window = {'start':main_window.start, 'end':main_window.end} if main_window else None
     stages = [stage_handoff(outputs, task) for task in outputs.task_results[-8:]]
@@ -48,13 +48,16 @@ def decision_materials(outputs, main_window=None):
         stage['evidence_state'] = ('not_queried' if not target else 'failed' if not ok else
             'values_received' if any((s.get('business_value_count') or 0)>0 or (s.get('returned_rows') or 0)>0 for s in ok) else
             'queried_empty_or_unconfirmed')
-    return {'main_window': window, 'task_results': stages, 'task_count':len(outputs.task_results),
+    result = {'main_window': window, 'task_results': stages, 'task_count':len(outputs.task_results),
             'evidence':selected, 'other_source_ids': [sid for sid in ids if sid not in visible][:30],
             'sources_received':len(ids), 'history_evidence':compact_history(outputs,window),
             'reading_contract':'任务结算不代表证据充分。按原题及待答条件判断。只有同口径且有相邻有效点才能比较涨幅。没有分钟P95证据时，窗口P95不能回答同刻P95变化。数值、缺失和范围以原文为准。'}
+    if followups:
+        result["investigation_checks"] = followups
+    return result
 
 
-def synthesis_context(outputs, main_window, verified_sources=()):
+def synthesis_context(outputs, main_window, verified_sources=(), *, followups=None):
     """Give open questions the recent decisions and evidence not in the verified facts."""
     window = {'start': main_window.start, 'end': main_window.end} if main_window else None
     relevant = RESOURCE_TOOLS | BUSINESS_TOOLS | DATA_READS
@@ -83,6 +86,15 @@ def synthesis_context(outputs, main_window, verified_sources=()):
         context[name + '_omitted'] = len(items) - len(selected)
     visible = {card['source_id'] for card in context['evidence']}
     context['archived_source_ids'] = [sid for sid in ids if sid not in visible][:12]
+    if followups:
+        # These values are selected by path, metric, minute and pointer. A
+        # latency citation must not suppress concurrent metrics from its raw.
+        context["investigation_checks"] = followups
+        context["other_originals_in_cited_sources"] = [
+            {"source_id": sid, "pointer": "/structuredContent/data/charts",
+             "meaning": "同一回执里的其他曲线仍可按路径、指标和时间回读"}
+            for sid in sorted(covered) if outputs.sources.get(sid, {}).get("tool_name") == "insights_metric_history"
+        ][:8]
     return json.dumps(context, ensure_ascii=False, separators=(',', ':'))
 
 

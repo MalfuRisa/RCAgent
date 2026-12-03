@@ -93,17 +93,14 @@ def references(text):
 
 
 def check_references(outputs, text):
-    return [
-        {
-            "source_id": s,
-            "exists_in_run": s in outputs.sources,
-            "original_saved": bool(
-                outputs.sources.get(s, {}).get("raw_path")
-                and Path(outputs.sources[s]["raw_path"]).is_file()
-            ),
-        }
-        for s in references(text)
-    ]
+    results = []
+    for sid in references(text):
+        source = outputs.sources.get(sid) or outputs.historical_sources.get(sid) or {}
+        path = source.get("raw_path")
+        results.append({"source_id": sid, "exists_in_run": sid in outputs.sources,
+                        "authorized_history": sid in outputs.historical_sources,
+                        "origin": source.get("origin"), "original_saved": bool(path and Path(path).is_file())})
+    return results
 
 
 NUMBER = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?(?![\w])")

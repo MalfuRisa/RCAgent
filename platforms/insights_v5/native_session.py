@@ -190,6 +190,18 @@ class NativeMcpSession:
         if cached and not self.auth_failed:
             return {**outcome,'cache_hit':True,'original_source_id':cached,'finished_at':time.time(),
                 'raw_result':self.outputs.materials.raw[cached]}
+        memory = self.outputs.turn_memory
+        if memory and self.profile == "business" and not self.auth_failed:
+            historical = memory.original_hit(name, arguments, self.source_context)
+            if historical:
+                return {**outcome, "historical_hit": True, "original_source_id": historical,
+                        "finished_at": time.time(), "raw_result": self.outputs.materials.raw[historical]}
+            rejection = memory.query_rejection(name, arguments)
+            if rejection:
+                self.outputs.event("incident_query_rejected", role, {"tool": name, "reason": rejection}, call_id=call_id)
+                return {**outcome, "finished_at": time.time(), "status": "tool_error",
+                        "error": {"code": "incident_coverage", "message": rejection, "retryable": False}}
+        held = memory.begin_query(name, arguments) if memory and self.profile == "business" else None
         try:
             raw = await controlled(self._send(outcome, execution, trace_ids), self.cancellation,
                                    self.deadline, budget=self.budget)
@@ -221,6 +233,9 @@ class NativeMcpSession:
                     "retryable": not self.auth_failed,
                 },
             )
+        finally:
+            if held:
+                memory.end_query(held)
         outcome["finished_at"] = time.time()
         return outcome
 

@@ -40,3 +40,6 @@ dist/
 .DS_Store
 poetry.lock
 poetry.toml
+
+# Local workbench instructions
+.agents/

@@ -103,20 +103,31 @@ class SourceMaterials:
         self.outputs = outputs
         self.raw = {}
         self.tool_names = {}
+        self.origins = {}
 
     def store(self, source_id, raw, tool_name=None):
         self.raw[source_id] = raw
         self.tool_names[source_id] = tool_name
         return self.outputs.save("sources/" + source_id + ".json", raw)
 
-    def read(self, source_id, pointer="", offset=0, limit=100, max_chars=16000):
+    def mount(self, source_id, raw, tool_name, origin):
+        self.raw[source_id] = raw
+        self.tool_names[source_id] = tool_name
+        self.origins[source_id] = origin
+
+    def original(self, source_id, pointer):
         if source_id not in self.raw:
-            raise ValueError("Unknown source_id in this run")
+            raise ValueError("Unknown source_id in this investigation scope")
+        return pointer_value(self.raw[source_id], pointer)
+
+    def read(self, source_id, pointer="", offset=0, limit=100, max_chars=16000):
         if offset < 0 or limit <= 0 or max_chars <= 0:
             raise ValueError("offset >= 0, limit and max_chars > 0 required")
+        value = self.original(source_id, pointer)
         raw = self.raw[source_id]
-        value = pointer_value(raw, pointer)
         result = {"source_id": source_id, "pointer": pointer, **page_counts(raw, self.tool_names.get(source_id))}
+        if source_id in self.origins:
+            result.update(historical=True, origin=self.origins[source_id])
         if isinstance(value, str):
             if offset > len(value):
                 raise ValueError("offset out of range")
@@ -160,9 +171,14 @@ class SourceMaterials:
     def search(self, query, scope="current"):
         if scope not in ("current", "history"):
             raise ValueError("scope must be current or history")
-        # No implicit external/history mount. Never scan arbitrary paths.
-        if scope == "history":
-            return {"scope": "history", "historical": True, "results": [], "notice": "No history mounted in this run"}
-        return {"scope": scope, "results": [{"source_id": key,
-            "read_entry": {"source_id": key}, "historical": False}
-            for key, value in self.raw.items() if query.lower() in dumps(value).lower()]}
+        history = scope == "history"
+        keys = self.origins if history else self.outputs.sources
+        result = {"scope": scope, "results": [{"source_id": key,
+            "read_entry": {"source_id": key}, "historical": history,
+            **({"origin": self.origins[key]} if history else {})}
+            for key in keys if query.lower() in dumps(self.raw[key]).lower()][:20]}
+        if history:
+            result["historical"] = True
+            if not keys:
+                result["notice"] = "No history mounted in this run"
+        return result

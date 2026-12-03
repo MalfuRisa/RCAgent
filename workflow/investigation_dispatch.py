@@ -31,8 +31,9 @@ from platforms.insights_v5.native_task_scope import TaskExecution
 from workflow.direct_query import DIRECT_TOOL, DirectQuery, direct_definition
 from workflow.native_tool_calls import calls_from, execute_batch, valid_ids, wire_message
 from workspace.catalog_preparation import catalog_cards
-from workspace.closeout_material import build as build_closeout_material
+from workspace.closeout_material import CloseoutMaterial, build as build_closeout_material
 from workspace.evidence_readiness import evaluate as evaluate_readiness
+from workspace.investigation_followups import Followups
 from workspace.investigation_projection import decision_materials, synthesis_context
 from workspace.native_tasks import save_task
 from workspace.read_budget import ReadBudget
@@ -105,8 +106,10 @@ class Dispatcher:
     def __init__(self, session, window=None, *, confirmed_main_window=False,
                  question=None, target_resource=None):
         self.session, self.outputs, self.window = session, session.outputs, window
+        self.memory = self.outputs.turn_memory
         self.confirmed_main_window = confirmed_main_window
         self.question = question or session.task
+        self.followups = Followups(self.outputs, self.question, window)
         self.target_resource = target_resource
         self.tasks, self.worker_runners, self.seen = {}, {}, {}
         self.latest, self.reserved = {}, set()
@@ -124,6 +127,7 @@ class Dispatcher:
             session.native.profile in {"business", "integrated"}
             and "insights_query_metrics" in session.native.tools
             and window is not None
+            and not (self.memory and self.memory.evaluate())
         )
         self.stats = {
             "calls": 0,
@@ -144,13 +148,13 @@ class Dispatcher:
             definitions[DIRECT_TOOL] = direct_definition()
         self.planner = session.runner("planner", definitions=definitions)
         self.direct = DirectQuery(self) if self.direct_available else None
-        self.planner.context_provider = lambda: json.dumps(decision_materials(self.outputs, self.window), ensure_ascii=False)
+        self.planner.context_provider = self.planner_materials
         self.outputs.conversation_id = self.planner.conversation_id
         self.planner.guide("planning-investigation")
         hint = concept_hint(session.task, session.budget)
         self.planner.instruction('同源概念提示（不是现场事实）：'+json.dumps(hint,ensure_ascii=False))
         self.outputs.event('concept_hint', 'planner', hint)
-        if not self.outputs.sources:
+        if not self.outputs.sources and not self.outputs.historical_sources:
             self.planner.instruction('程序确认：当前run材料集为空；未挂载历史库。现在无需search_materials，可依据实际工具直接派工。后续有来源后仍可检索，关键词没命中不代表全库为空。')
             self.planner.definitions.pop('search_materials',None)
             self.planner.refresh_binding()
@@ -173,6 +177,12 @@ class Dispatcher:
                 "对象必须逐字来自原题。app-path 常用指标：server_response_time、percentile95、percentile99、request_rate。"
                 "需要消歧、分步选择查询、跨来源或证据性质需研判时仍用派工。"
                 "原题点名的每一条路径都需要对应证据。开放题根据已返范围找出可能改变结论的对照对象，再做定向查询。"
+            )
+        if self.memory and self.memory.evaluate():
+            self.planner.instruction(
+                "本次需要有向路径的分钟原值。程序提供当前范围、原文覆盖、待取的目标路径。"
+                "只对 only_query_servers 中尚缺原值的路径分配 insights_metric_history first_result 小任务。"
+                "窗口汇总无法用于本轮分钟证据。Worker 按该路径的客户端、服务端、指标和绝对窗取数。"
             )
         self.planner.instruction(
             "证据够用或调查余量不足时，可调用 close_investigation 主动结束取证；"
@@ -210,10 +220,20 @@ class Dispatcher:
         budget = self.session.budget
         return budget.clock() - budget.started if budget else None
 
+    def planner_materials(self):
+        checks = self.followups.projection() if self.followups.current() else None
+        view = decision_materials(self.outputs, self.window, followups=checks)
+        if self.memory and (self.memory.turn.history or self.memory.evaluate()):
+            view["incident_context_data"] = self.memory.planner_projection()
+        return json.dumps(view, ensure_ascii=False)
+
     def current_readiness(self):
         version = (len(self.outputs.sources), self.window)
         if version != self.readiness_version:
-            self.readiness = evaluate_readiness(self.outputs, self.question, self.window)
+            coverage = self.memory.evaluate() if self.memory and (
+                "insights_metric_history" in self.session.native.tools or self.outputs.historical_sources
+            ) else None
+            self.readiness = coverage.readiness if coverage else evaluate_readiness(self.outputs, self.question, self.window)
             self.readiness_version = version
         return self.readiness
 
@@ -546,6 +566,8 @@ class Dispatcher:
                             "window_kind": context.window_kind,
                             "main_window": self.window.card() if self.window else None,
                             "prepared_catalog": catalog_cards(self.outputs, context.spec),
+                            **({"incident_context_data": self.memory.worker_projection(context.spec.question)}
+                               if self.memory and (self.memory.turn.history or self.memory.evaluate()) else {}),
                         },
                         ensure_ascii=False,
                     )
@@ -677,7 +699,7 @@ class Dispatcher:
         handled = False
         read_budget = ReadBudget(settings.PLANNER_READ_BUDGET_CHARS)
         names = [call.get("name") for call in calls]
-        evidence_names = set(self.entries) | {LEGACY_DISPATCH, DIRECT_TOOL, "read_material"}
+        evidence_names = set(self.entries) | {LEGACY_DISPATCH, DIRECT_TOOL, "read_material", "read_investigation_turn"}
         has_evidence = any(name in evidence_names for name in names)
         closeout_seen = False
         for call in calls:
@@ -770,10 +792,33 @@ class Dispatcher:
                 fix="补查：" + "；".join(readiness.pending),
             )
             receipt.update(status="rejected", rejected=[rejection_item(0, rejection)])
+        elif (check := self.next_open_check(readiness, "close_investigation")):
+            receipt.update(status="deferred", next_check=check,
+                           detail="先处理该核验事项。可回读时直接读原文，缺同口径原值时定向派工。")
         else:
             self.closeout_requested = reason or "Planner 主动结束取证"
             receipt.update(status="accepted", detail="Closeout accepted; no further tools will run.")
         self._pair(call, receipt)
+
+    def next_open_check(self, readiness, entry):
+        budget = self.session.budget
+        if readiness.kind != "unhandled" or (
+            budget and budget.remaining("investigation") < settings.CLOSEOUT_MIN_INVESTIGATION_MARGIN
+        ):
+            return None
+        check = self.followups.next_check(self.session.native.tools.keys() | self.session.local_handlers.keys())
+        if check:
+            self.outputs.event("closeout_deferred_for_check", "planner", {"entry": entry, "check": check})
+        return check
+
+    def open_delivery(self, text):
+        checks = self.followups.current()
+        if not checks:
+            return text
+        self.followups.archive()
+        facts = [fact.text for fact in self.followups.facts() if fact.text not in text]
+        pending = [fact.text for fact in self.followups.gaps()]
+        return " ".join([text, *facts, *pending]).strip()
 
     def should_closeout_after_batch(self):
         """Once evidence exists and one more investigation round cannot finish, close out."""
@@ -797,7 +842,16 @@ class Dispatcher:
         budget = self.session.budget
         readiness = readiness or self.current_readiness()
         self.report_readiness(readiness)
+        if self.memory:
+            self.memory.read_receipts(readiness)
         material = build_closeout_material(self.outputs, self.question, self.window, readiness)
+        open_question = readiness.kind == "unhandled"
+        if open_question and self.followups.current():
+            if material is None:
+                material = CloseoutMaterial(self.question, {"start": self.window.start, "end": self.window.end}, readiness.kind)
+            material.facts.extend(self.followups.facts())
+            material.gaps.extend(self.followups.gaps())
+            self.followups.archive()
         if material is not None:
             self.outputs.closeout_material = material.to_dict()
             rendered = material.render()
@@ -807,10 +861,17 @@ class Dispatcher:
         self.outputs.closeout_rounds += 1
         self.outputs.closeout_trigger = trigger
         instruction = f"现在停止取证（{reason}）。" + CLOSEOUT_INSTRUCTION
-        open_question = readiness.kind == "unhandled"
+        if readiness.kind == "incident_series":
+            instruction += "按已核验句子交付原值、覆盖与缺口；可调整顺序，使用原句保留对象、数字和出处。"
+        if open_question and self.followups.current():
+            instruction += "用已核对的同路径同刻对照说明支持或削弱的解释，保留出处和归因边界。已核对的数据应直接引用，缺口只对应仍未解决的核验事项。"
         context = None
         if open_question:
-            context = synthesis_context(self.outputs, self.window, material.numeric_source_ids if material else ())
+            context = synthesis_context(self.outputs, self.window, material.numeric_source_ids if material else (),
+                                        followups=self.followups.projection() if self.followups.current() else None)
+            if self.memory and self.memory.turn.history:
+                context = json.dumps({"new_evidence": json.loads(context),
+                                      "incident_context_data": self.memory.planner_projection()}, ensure_ascii=False)
         messages = self.planner.closeout_messages(instruction, material=material, context=context)
         prompt_chars = sum(len(str(message.content)) for message in messages)
         self.outputs.closeout_prompt_chars = prompt_chars
@@ -867,9 +928,11 @@ class Dispatcher:
         elif readiness.gaps:
             body = self.save_partial(material, self.remaining_evidence_reason(readiness, reason))
         else:
-            body = material.compose(text) if material and not open_question else text
+            body = self.open_delivery(text) if open_question else material.compose(text) if material else text
             if body:
                 self.outputs.save_draft(body, **self.planner.ids)
+                if readiness.kind == "incident_series" and not material.has_checked_model_sentence(text):
+                    self.outputs.draft_producer = "program_verified_from_originals"
         self.finish_closeout(status, trigger, text, body)
 
     def save_partial(self, material, reason):
@@ -942,6 +1005,12 @@ class Dispatcher:
         )
 
     async def run(self):
+        if self.memory and self.memory.turn.history:
+            await self.memory.compact_if_needed(self.planner)
+        initial = self.current_readiness()
+        if initial.kind == "incident_series" and (initial.ready or (initial.gaps and not initial.pending)):
+            await self.closeout(initial.reason, trigger="evidence", readiness=initial)
+            return
         failures = 0
         while True:
             self.planner.planner_decision_id = "decision_" + uuid.uuid4().hex
@@ -1000,6 +1069,9 @@ class Dispatcher:
                         trigger="evidence",
                         readiness=readiness,
                     )
+                    return
+                if readiness.kind == "incident_series" and not readiness.pending:
+                    await self.closeout("已完成本轮可执行的取证", trigger="unfilled", readiness=readiness)
                     return
                 if self.should_closeout_after_batch():
                     await self.closeout(
@@ -1077,9 +1149,18 @@ class Dispatcher:
                 if readiness.gaps:
                     await self.closeout(self.remaining_evidence_reason(readiness), trigger="program", readiness=readiness)
                     return
+                if (check := self.next_open_check(readiness, "direct_text")):
+                    self.planner.instruction("收尾前处理这个具体核验事项。优先回读可用原文，仅在缺值时定向派工。\n"
+                                             + json.dumps(check, ensure_ascii=False))
+                    continue
                 if self.tasks or self.outputs.sources:
                     self.outputs.event("planner_text_delivered", "planner", {"reason": readiness.reason})
-                    self.outputs.save_draft(text, **self.planner.ids)
+                    if self.followups.current():
+                        self.outputs.save("closeout-model.md", text)
+                    self.outputs.save_draft(self.open_delivery(text), **self.planner.ids)
+                    return
+                if self.followups.current():
+                    await self.closeout("交付仍可核验的历史证据及剩余事项", trigger="planner", readiness=readiness)
                     return
                 self.outputs.save("initial-plan.md", text)
             else:

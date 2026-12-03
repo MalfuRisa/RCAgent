@@ -37,7 +37,7 @@ class RoleRunner:
         if definitions is None:
             definitions = dict(owner.local_definitions) if role != "review" else {}
             if execution:
-
+                definitions.pop("read_investigation_turn", None)
                 definitions.update(
                     {
                         n: d

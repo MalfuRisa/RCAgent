@@ -5,6 +5,8 @@ import time
 import uuid
 from pathlib import Path
 
+from platforms.business_policy import DATA_READS
+
 from .native_materials import SourceMaterials, page_counts
 from .business_materials import observation
 from .query_context import query_context
@@ -44,6 +46,12 @@ class RunOutputs:
         self.root.mkdir(parents=True, exist_ok=False)
         (self.root / "sources").mkdir()
         self.conversation_id = "conversation_" + uuid.uuid4().hex
+        self.incident_id = self.message_id = self.turn_seq = None
+        self.turn_memory = None
+        self.historical_sources = {}
+        self.remote_business_calls = 0
+        self.historical_query_hits = 0
+        self.investigation_checks = []
         self.started = time.monotonic()
         self.sources, self.texts, self.paths = {}, {}, {}
         self.errors, self.usage, self.secrets = [], [], []
@@ -119,6 +127,8 @@ class RunOutputs:
     def event(self, kind, role, payload=None, **ids):
         if self.sealed:
             return None
+        if kind == "mcp_call_started" and (payload or {}).get("tool") in DATA_READS:
+            self.remote_business_calls += 1
         self.sequence += 1
         event = {
             "event_id": uuid.uuid4().hex,
@@ -160,6 +170,18 @@ class RunOutputs:
     def tool_result(self, outcome):
         if self.sealed:
             return json.dumps({"status": "cancelled", "source_id": None, "error": "Run already delivered"})
+        if outcome.get("historical_hit"):
+            sid = outcome["original_source_id"]
+            historical = sid in self.historical_sources
+            origin = (self.historical_sources[sid]["origin"] if historical else
+                      {"run_id": self.run_id, "seq": self.turn_seq, "message_id": self.message_id})
+            self.historical_query_hits += 1
+            self.event("historical_query_hit", outcome["role"],
+                       {"tool": outcome["tool"], "origin": origin, "mcp_call_started": False},
+                       source_id=sid, call_id=outcome["call_id"])
+            view = json.loads(self.materials.model_view(sid, self.materials.raw[sid]))
+            return json.dumps(view | {"status": "ok", "historical": historical, "reused_original": True,
+                                      "origin": origin}, ensure_ascii=False)
         if outcome.get('cache_hit'):
             sid = outcome['original_source_id']
             self.event('preparation_cache_hit',outcome['role'],{'tool':outcome['tool'],
@@ -318,7 +340,7 @@ class RunOutputs:
         checks = getattr(self, 'checked_evidence', None)
         evidence = checks['history_evidence'] if checks is not None else checked_history(self)
         invalid_refs = [ref['source_id'] for ref in (checks or {}).get('references', [])
-                        if not ref['exists_in_run'] or not ref['original_saved']]
+                        if not (ref['exists_in_run'] or ref.get('authorized_history')) or not ref['original_saved']]
         program_text = evidence_text(evidence, invalid_refs)
         limitations = list(self.errors) + ([limitation] if limitation else [])
         if worker and not review and self.review_status not in {"program_checked", "focused_completed"}:
@@ -338,6 +360,8 @@ class RunOutputs:
             "tasks_accepted": dispatch.get("accepted", len(self.task_results)),
             "tasks_executed": len(self.task_results),
             "sources_received": len(self.sources),
+            "remote_business_calls": self.remote_business_calls,
+            "historical_query_hits": self.historical_query_hits,
             "dispatch_calls": dispatch.get("calls", 0),
             "rejected_items": dispatch.get("rejected", 0),
             "corrections_used": dispatch.get("corrections", 0),
@@ -393,9 +417,13 @@ class RunOutputs:
             "runtime": "rcagent",
             "run_id": self.run_id,
             "conversation_id": self.conversation_id,
+            "incident_id": self.incident_id,
+            "message_id": self.message_id,
+            "turn_seq": self.turn_seq,
             "execution_status": status,
-            "answer_source": "model"
-            if review or worker
+            "answer_source": "program_verified"
+            if self.draft_producer == "program_verified_from_originals"
+            else "model" if review or worker
             else "program_partial"
             if self.verified_partial
             else "program_assembled_model_partials"
@@ -436,10 +464,20 @@ class RunOutputs:
                 }
             ],
             "sources": list(self.sources.values()),
+            "historical_sources": [
+                {key: source[key] for key in ("source_id", "tool_name", "raw_path", "origin", "finished_at")}
+                for source in self.historical_sources.values()
+            ],
             "limitations": limitations,
             "usage_if_available": self.usage,
             "elapsed_seconds": time.monotonic() - self.started,
         }
+        if getattr(self, "clarification_body", None):
+            report.update(body=self.clarification_body, answer_source="program_clarification",
+                          answer_status="clarification", body_producer="program_clarification")
+        readiness = self.evidence_readiness
+        if readiness and readiness.get("kind") == "incident_series" and readiness.get("ready") and not invalid_refs:
+            report["evidence_status"] = "minute_values_verified"
         self.checkpoint()
         if getattr(self, "review_note", None):
             report["body"] += "\n\n复核提示（未自动改写前文）：\n" + self.review_note

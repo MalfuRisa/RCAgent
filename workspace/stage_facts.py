@@ -112,7 +112,7 @@ def program_handoff(outputs, execution):
     scope = execution.spec.target_tools
     facts, unrecognized = [], []
     for sid in dict.fromkeys(execution.source_ids):
-        source = outputs.sources.get(sid)
+        source = outputs.sources.get(sid) or outputs.historical_sources.get(sid)
         if not source or source['tool_name'] not in scope:
             continue
         fact = fact_source(source, outputs.materials.raw.get(sid))
@@ -122,6 +122,8 @@ def program_handoff(outputs, execution):
                 'error': source.get('error'), 'read_entry': {'source_id': sid, 'pointer': ''},
             })
             continue
+        if "origin" in source:
+            fact.update(historical=True, origin=source["origin"])
         facts.append(fact)
     if not facts:
         return None, 'unrecognized_or_semantic_target'

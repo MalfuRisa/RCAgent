@@ -25,6 +25,7 @@ class Readiness:
     metrics: dict = field(default_factory=dict)
     results: list = field(default_factory=list)
     ranking: bool = False
+    material: object = None
 
     @property
     def ready(self):
@@ -32,7 +33,8 @@ class Readiness:
 
     @property
     def tool(self):
-        return {"temporal_history": HISTORY_TOOL, "direct_metrics": METRICS_TOOL}.get(self.kind)
+        return {"temporal_history": HISTORY_TOOL, "direct_metrics": METRICS_TOOL,
+                "incident_series": HISTORY_TOOL}.get(self.kind)
 
     @property
     def reason(self):

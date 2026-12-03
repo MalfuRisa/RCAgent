@@ -29,19 +29,20 @@ class Conversation:
         # Cut only at an AI boundary. Its ToolMessages and trailing corrections stay paired.
         return self.messages[:turns[0]] + self.messages[turns[-2]:]
 
-    def estimated_tokens(self, model, messages=None):
+    def estimated_tokens(self, model, messages=None, *, definitions=None):
         messages = self.messages if messages is None else messages
+        definitions = self.definitions if definitions is None else definitions
         try:
             count = model.get_num_tokens_from_messages(messages)
-            schema = model.get_num_tokens(json.dumps(self.definitions, ensure_ascii=False))
+            schema = model.get_num_tokens(json.dumps(definitions, ensure_ascii=False))
             return count + schema
         except Exception:  # noqa: BLE001 -- tokenizer estimation fallback
             # Fallback estimate only, never a separate admission threshold.
             size = sum(len(str(m.content)) for m in messages)
-            return max(self.last_input_tokens, size // 2) + len(json.dumps(self.definitions)) // 2
+            return max(self.last_input_tokens, size // 2) + len(json.dumps(definitions)) // 2
 
-    def needs_compaction(self, model, messages=None):
-        return self.capacity and self.estimated_tokens(model, messages) + self.reserve >= .85 * self.capacity
+    def needs_compaction(self, model, messages=None, *, definitions=None):
+        return self.capacity and self.estimated_tokens(model, messages, definitions=definitions) + self.reserve >= .85 * self.capacity
 
     def old_boundary(self):
         turns = [i for i, m in enumerate(self.messages) if isinstance(m, AIMessage)]

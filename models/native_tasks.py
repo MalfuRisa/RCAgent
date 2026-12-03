@@ -74,7 +74,7 @@ def original_window(value):
 
 
 _BEIJING_INTERVAL = re.compile(
-    r'北京时间\s*(\d{4})年(\d{1,2})月(\d{1,2})日\s*'
+    r'北京时间\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*'
     r'(\d{1,2}:\d{2}(?::\d{2})?)\s*[–—~～至-]\s*(\d{1,2}:\d{2}(?::\d{2})?)'
 )
 

@@ -3,11 +3,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from langchain_core.messages import AIMessageChunk
 from mcp.types import CallToolResult
 
 from agents.investigation_session import InvestigationSession
+from config import settings
 from graph import build_parent_graph
 from platforms.insights_v5.native_session import NativeMcpSession
 
@@ -143,10 +145,11 @@ class InvestigationTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / "run"
-            result = await build_parent_graph(runtime_factory=runtime).ainvoke({
-                "incident_text": QUESTION, "query_window": {"start_time": START, "end_time": END},
-                "output_directory": str(archive), "review_mode": "program",
-            })
+            with patch.object(settings, "WORKSPACE_ROOT", Path(folder) / "workspace"):
+                result = await build_parent_graph(runtime_factory=runtime).ainvoke({
+                    "incident_text": QUESTION, "query_window": {"start_time": START, "end_time": END},
+                    "output_directory": str(archive), "review_mode": "program",
+                })
             self.assertTrue((archive / "report.md").is_file())
             self.assertEqual(len(list((archive / "sources").glob("*.json"))), 2)
             self.assertEqual(native_sessions[0].sent, [FRONT, OTHER])

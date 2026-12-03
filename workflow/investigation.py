@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +17,8 @@ from agents.investigation_transport import RunCancellation, interruption_reason
 from config import settings
 from models.native_tasks import explicit_question_window, original_window
 from models.states import SreParentState
+from workspace.incident_memory import TurnMemory
+from workspace.incident_turns import HEARTBEAT_SECONDS, TurnRepository
 from workspace.investigation_outputs import RunOutputs
 
 from .investigation_dispatch import Dispatcher
@@ -106,28 +110,41 @@ async def run_roles(session, outputs, state):
             except PhaseExpired as later:
                 outputs.record_stop(later.reason)
     session.closing = True
+    if outputs.turn_memory:
+        outputs.turn_memory.remember_window(window or getattr(session.native, "resolved_window", None))
     if outputs.answer("worker"):
         await review_draft(session, state.get("review_mode", "program"))
 
 
-async def _investigate(state, runtime_factory=None):
-    run_id = state.get("run_id") or "run_" + uuid.uuid4().hex
+async def _keep_turn(repo, turn, cancellation):
+    while not cancellation.is_set():
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        if not await repo.heartbeat(turn):
+            cancellation.set()
+            break
+
+
+async def _investigate(state, runtime_factory, repo, turn, budget):
+    run_id = turn.run_id
     root = Path(
         state.get("output_directory") or settings.WORKSPACE_ROOT / "runs" / run_id
-    )
-    budget = _ENTRY_BUDGETS.pop(state.get("native_budget"), None) or ENTRY_BUDGET.get() or RunBudget(state.get("deadline"))
+    ).resolve()
     outputs = RunOutputs(root, run_id)
+    outputs.incident_id, outputs.message_id, outputs.turn_seq = turn.incident_id, turn.message_id, turn.seq
     outputs.budget = budget
     outputs.review_mode = state.get("review_mode", "program")
     outputs.stop_reason = None
     outputs.event("request_received", "system")
     outputs.event("budget_created", "system", budget.card())
-    outputs.secrets.append(settings.LLM_API_KEY)
+    outputs.secrets.extend((settings.LLM_API_KEY, os.getenv("RCAGENT_NATIVE_MCP_TOKEN"),
+                            os.getenv("RCAGENT_BUSINESS_MCP_TOKEN")))
     outputs.save(
         "input.json",
-        {k: v for k, v in state.items() if k not in {"messages", "final_report", "native_budget"}},
+        {k: v for k, v in state.items() if k not in {"messages", "final_report", "native_budget"}}
+        | {"incident_id": turn.incident_id, "message_id": turn.message_id, "run_id": run_id},
     )
     cancellation = RunCancellation()
+    heartbeat = asyncio.create_task(_keep_turn(repo, turn, cancellation))
     deadline = None
     _ACTIVE[run_id] = cancellation
     status, limitation = "completed", None
@@ -137,23 +154,25 @@ async def _investigate(state, runtime_factory=None):
         writer = lambda _: None
 
     def progress(event):
-        writer({"run_id": run_id, "runtime": "rcagent", **event})
+        writer({"run_id": run_id, "incident_id": turn.incident_id, "message_id": turn.message_id,
+                "runtime": "rcagent", **event})
 
     try:
-        instruction = initial_instruction(state)
-        outputs.instruction = instruction
-        deadline = None  # User wall deadline was converted once into the monotonic RunBudget.
-        if outputs.review_mode not in {"program", "focused"}:
-            raise ValueError("review_mode must be program or focused")
-        factory = runtime_factory or InvestigationSession
-        async with factory(
-            outputs,
-            task=instruction,
-            cancellation=cancellation,
-            deadline=deadline,
-            progress=progress,
-        ) as session:
-            await run_roles(session, outputs, state)
+        memory = outputs.turn_memory = TurnMemory(turn, outputs, state)
+        outputs.instruction = initial_instruction(memory.state)
+        if memory.clarify:
+            outputs.clarification_body = memory.clarify
+            outputs.event("incident_clarification", "system", {"message": memory.clarify})
+        else:
+            factory = runtime_factory or InvestigationSession
+            async with factory(
+                outputs,
+                task=outputs.instruction,
+                cancellation=cancellation,
+                deadline=deadline,
+                progress=progress,
+            ) as session:
+                await run_roles(session, outputs, memory.state)
     except asyncio.CancelledError:
         reason = interruption_reason(cancellation, deadline) or "task_cancelled"
         outputs.record_stop(reason)
@@ -200,14 +219,21 @@ async def _investigate(state, runtime_factory=None):
         outputs.event("execution_error", "system", {"message": limitation})
     finally:
         _ACTIVE.pop(run_id, None)
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
         if not outputs.answer("worker"):
+            coverage = outputs.turn_memory.evaluate() if outputs.turn_memory else None
+            if coverage and coverage.material.facts and not outputs.verified_partial:
+                outputs.turn_memory.read_receipts(coverage.readiness)
+                outputs.save_verified_partial(coverage.material.partial("以上是程序从原始回执核验的结果。"))
             assemble_partials(outputs)
     report = outputs.publish(status, limitation)
     outputs.event("result_ready", "system", {"elapsed_seconds": budget.clock()-budget.started})
     outputs.save("result-ready.json", {"elapsed_seconds": budget.clock()-budget.started, "budget": budget.card()})
     report["elapsed_seconds"] = budget.clock()-budget.started
-    outputs.sealed = True
-    return {
+    result = {
+        "incident_id": turn.incident_id,
+        "message_id": turn.message_id,
         "run_id": run_id,
         "conversation_id": outputs.conversation_id,
         "runtime": "rcagent",
@@ -219,12 +245,47 @@ async def _investigate(state, runtime_factory=None):
         "answer_status": report["answer_status"],
         "final_report": report,
     }
+    memory = outputs.turn_memory
+    saved = (memory.delivery(report) if memory else {"body": report["body"], "sources": [], "archive": str(root)})
+    summary = memory.next_summary if memory else None
+    # The linked archive is produced before the short, fenced delivery transaction.
+    result = json.loads(outputs.redact(json.dumps(result, ensure_ascii=False, default=str)))
+    saved = json.loads(outputs.redact(json.dumps(saved, ensure_ascii=False, default=str)))
+    if not await repo.deliver(turn, result, saved, summary):
+        outputs.event("incident_turn_superseded", "system")
+        return receipt(turn, "interrupted", "该轮已中断，执行结果未写入调查。可使用同一调查编号发送一条新消息。")
+    outputs.save("incident-memory.json", saved | {"summary_generated": summary})
+    outputs.event("incident_turn_delivered", "system", {"seq": turn.seq, "summary_saved": bool(summary)})
+    outputs.sealed = True
+    return result
+
+
+def receipt(turn, status, body):
+    ids = {"incident_id": turn.incident_id, "message_id": turn.message_id, "run_id": turn.run_id}
+    return {**ids, "runtime": "rcagent", "execution_status": status, "answer_status": "none",
+            "final_report": {**ids, "execution_status": status, "answer_status": "none",
+                             "evidence_status": "unchecked", "body": body}}
 
 
 async def investigate(state, runtime_factory=None):
+    turn = None
     try:
-        return await _investigate(state, runtime_factory)
-    except (ValueError, OSError) as exc:
+        budget = _ENTRY_BUDGETS.pop(state.get("native_budget"), None) or ENTRY_BUDGET.get() or RunBudget(state.get("deadline"))
+        repo = TurnRepository(settings.WORKSPACE_ROOT)
+        turn = await repo.admit(state)
+        if turn.status == "delivered":
+            turn.result["final_report"]["delivery_status"] = "duplicate"
+            return turn.result
+        if turn.status == "running":
+            return receipt(turn, "in_progress", "这项调查已有一轮正在执行，可以用相同的消息编号重试查看。")
+        if turn.status == "interrupted":
+            return receipt(turn, "interrupted", "该消息对应的执行已中断。可用同一调查编号发送一条新消息。")
+        try:
+            return await _investigate(state, runtime_factory, repo, turn, budget)
+        except BaseException:
+            await repo.interrupt(turn)
+            raise
+    except (ValueError, OSError, sqlite3.Error) as exc:
         body = "本地输入或归档初始化失败：" + str(exc)
         return {"runtime": "rcagent", "execution_status": "execution_error", "execution_error": {"message": body},
             "answer_status": "none", "final_report": {"runtime": "rcagent", "execution_status": "execution_error",

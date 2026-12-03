@@ -55,7 +55,15 @@ class InvestigationSession:
         try:
             async with initialization_guard(self.cancellation, self.deadline, self.budget):
                 self.check_active()
-                await self.stack.enter_async_context(self.native)
+                memory = self.outputs.turn_memory
+                coverage = memory.evaluate() if memory else None
+                if coverage and not coverage.readiness.pending:
+                    self.outputs.event("incident_local_only", "system", {
+                        "historical_sources": coverage.readiness.source_ids,
+                        "ready": coverage.readiness.ready,
+                    })
+                else:
+                    await self.stack.enter_async_context(self.native)
                 self.check_active()
                 self.model = self.model or get_investigation_model()
                 self.outputs.secrets.append(settings.LLM_API_KEY)
