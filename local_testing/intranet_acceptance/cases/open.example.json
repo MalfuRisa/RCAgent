@@ -1,8 +1,0 @@
-{
-  "incident_text": "调查 client-a 的两条出站路径是否存在响应时延尖峰或持续高位。用同一时段的指标做对照，并列出需要继续查证的原因。",
-  "query_window": {
-    "start_time": 1767225600,
-    "end_time": 1767229200
-  },
-  "review_mode": "program"
-}

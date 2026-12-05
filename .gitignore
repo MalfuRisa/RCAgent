@@ -1,50 +1,7 @@
-# Credentials and local environment
-.env
-.env.*
-!.env.example
-*.key
-*.pem
-.venv/
-venv/
-.envrc
-
-# Intranet configuration and captured prompts for this workstation
-/local_testing/intranet_acceptance/manifest.json
-/local_testing/intranet_acceptance/cases/open.json
-/local_testing/intranet_acceptance/cases/path.json
-
-# Local run records and data
-var/
-archive/
-学习材料归档/
-文档/
-Results/
-test-results/
-local_testing/assessments/
-local_testing/datasets/
-local_testing/evidence/
-local_testing/live/
-local_testing/var/
-*.log
+/var/
+/rcagent
+/rcagent.exe
+/.env
 *.sqlite3
-*.sqlite3-journal
-*.zip
-
-# Python and local development
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-.pytest_cache/
-.ruff_cache/
-.coverage
-.langgraph_api/
-.vscode/
-.idea/
-.DS_Store
-poetry.lock
-poetry.toml
-
-# Local workbench instructions
-.agents/
+*.sqlite3-wal
+*.sqlite3-shm

@@ -1,71 +1,78 @@
-# RCAgent-Python
+# RCAgent-Go
 
-RCAgent 用只读 MCP 工具调查运维问题。主控可以直接查指标，也可以把彼此独立的取数任务并发交给 Worker。程序从原始回执提取可核对的事实并检查必答项，最终保存正文和来源。后续问题使用同一调查编号，按访问范围和证据覆盖情况复用历史原文。
+RCAgent-Go 是 RCAgent 的独立 Go 实现。CLI 和回环网页共用同一套调查引擎、证据档案与 SQLite 多轮记忆。概念词典、技能手册和既有网页都内嵌在可执行文件里。
 
-## 配置和运行
+## 编译和运行
 
-使用 Python 3.13。在仓库根目录可执行 `poetry install` 安装依赖。首次配置时，从 `.env.example` 创建 `.env`，填入支持流式工具调用的 OpenAI 兼容模型和可用的 Streamable HTTP MCP 地址。联合查询使用 `integrated`，分别配置 Native 和 Business 地址。需鉴权的服务使用对应的 `_TOKEN` 变量。
+使用 Go 1.23 或更新版本。
 
-准备一个 `task.json`，填写调查问题和实际时间窗口。
+```powershell
+$env:CGO_ENABLED = '0'
+go build -trimpath -o rcagent.exe ./cmd/rcagent
+
+.\rcagent.exe OUTPUT_DIR task.json
+.\rcagent.exe --chat
+.\rcagent.exe --chat --incident-id incident_0123456789abcdef0123456789abcdef
+.\rcagent.exe --web --port 8765
+```
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o rcagent ./cmd/rcagent
+./rcagent --web --port 8765
+```
+
+单次 CLI 调查使用新的输出目录，依次向标准输出写入进度 JSONL、摘要 JSON 和正文。网页默认监听 `127.0.0.1:8765`，使用启动时打印的地址。交互模式用 `/exit` 结束。命令行任务也可以用 `--incident-id` 或输入文件的 `incident_id` 续查。
+
+## 环境变量
+
+| 用途 | 变量 |
+| --- | --- |
+| 基础模型 | `RCAGENT_LLM_MODEL`、`RCAGENT_LLM_BASE_URL`、`RCAGENT_LLM_API_KEY` |
+| 快、强模型覆盖 | `RCAGENT_LLM_FAST_MODEL`、`RCAGENT_LLM_STRONG_MODEL`，以及同前缀的 `_BASE_URL`、`_API_KEY` |
+| MCP 来源 | `RCAGENT_MCP_PROFILE` 取 `native`、`business` 或 `integrated` |
+| Business | `RCAGENT_BUSINESS_MCP_URL`、`RCAGENT_BUSINESS_MCP_TOKEN`、`RCAGENT_BUSINESS_BACKEND_URL` |
+| Native | `RCAGENT_NATIVE_MCP_URL`、`RCAGENT_NATIVE_MCP_TOKEN`、`RCAGENT_V5_QUERIES_HTTP_URL` |
+| 访问范围 | `RCAGENT_ALLOWED_NAMESPACES`、`RCAGENT_WORKSPACE_PRINCIPAL` |
+| 会话存储 | `RCAGENT_WORKSPACE_ROOT` 默认是当前目录下的 `var/incident-workspaces`。迁移旧归档时可用 `RCAGENT_PYTHON_REFERENCE` 指向重命名后的 Python 仓库 |
+| 并发额度 | `RCAGENT_FAST_MODEL_CONCURRENCY` 为 4，`RCAGENT_STRONG_MODEL_CONCURRENCY` 为 1，`RCAGENT_NATIVE_WORKER_CONCURRENCY` 为 5，`RCAGENT_NATIVE_CONCURRENCY` 为 8 |
+| 模型上下文 | `RCAGENT_MODEL_CONTEXT_TOKENS`、`RCAGENT_MODEL_OUTPUT_RESERVE_TOKENS`、`RCAGENT_PLANNER_READ_BUDGET_CHARS` |
+
+使用你信任的 OpenAI-compatible Chat Completions 地址。调查用同一个单调计时起点计算 300 秒交付、200 秒取证、270 秒成稿。更早的任务截止时间会同步缩短三个阶段。
+
+## 输入和归档
+
+自然语言任务接受 `incident_text`、`task` 或 `app_summary`。可以同时传入 `target_cluster`、`target_namespace`、`target_resource`、`query_window`、`review_mode`、`deadline`、`incident_id` 和 `message_id`。时间窗用 Unix 秒或带时区的 RFC3339 时间，键名支持 `start/end` 和 `start_time/end_time`。截止时间是 Unix 秒。
+
+完全明确的单次路径窗口查询可以直接使用结构化输入。
 
 ```json
 {
-  "incident_text": "请查看 client-a 访问 service-a 时的普通响应时延。",
-  "query_window": {"start_time": 1767225600, "end_time": 1767229200},
-  "review_mode": "program"
+  "query_window": {"start": 1795479360, "end": 1795482960},
+  "metric_query": {
+    "dataset": "app-path",
+    "client": "client-a",
+    "servers": ["frontend"],
+    "metrics": ["server_response_time"],
+    "statistic": "last"
+  }
 }
 ```
 
+运行目录包含 `input.json`、`runtime.json`、`events.jsonl`、`sources.json`、`sources/`、`tasks/`、`checks.json`、`result.json`、`report.md`、`return-receipt.json` 和 `response-completed.json`。报告保留正文、程序核实的数据卡片和待核验范围。数值卡片的 `source_id` 与 JSON Pointer 可定位到原始回执。历史复用还会核对会话访问范围、监控路由和原文 SHA-256。
+
+## 测试与离线回放
+
 ```powershell
-poetry run python -m local_testing.run_investigation var/runs/example task.json
-poetry run python -m local_testing.run_investigation --chat
-poetry run python -m local_testing.run_investigation --chat --incident-id "<调查编号>"
+$env:RCAGENT_PYTHON_REFERENCE = 'D:/Business/Agents/RCAgent-Python'
+$env:TMP = (New-Item -ItemType Directory -Force 'var/test-tmp').FullName
+go test ./...
+.\rcagent.exe --replay 'D:/Business/Agents/RCAgent-Python/var/offline-data/cases' 'var/replay-acceptance'
 ```
-
-JSON 入口要求使用新输出目录。也可以在后续输入里传入首轮实际返回的 `incident_id`，用 `message_id` 幂等重试同一条消息。CLI 先打印进度 JSONL，随后打印最终摘要 JSON 和正文。运行目录保存 `report.md`、`result.json`、`events.jsonl`、`sources.json` 和原始工具回执，CLI 最后写入 `return-receipt.json` 与 `response-completed.json`。单轮默认预算为 300 秒。
-
-### Windows Web
-
-在仓库根目录执行 `cmd /c 启动RCAgent.cmd --build-only`，用 Node.js 编译页面。运行 Web 时，按联调说明准备本机 `manifest.json` 和 WSL 环境，再执行 `cmd /c 启动RCAgent.cmd`。Web 记录存于 `var/web/`。传入 `--check` 可以检查所配置的 HTTP MCP。[联调配置说明](local_testing/intranet_acceptance/README.md)
-
-### LangGraph Studio
-
-CLI、Web 和 Studio 通过 `graph.py` 装配同一个调查流程。流程实现位于 `workflow/investigation.py`。Studio 配置指向 `graph.py:parent_graph`。
 
 ```sh
-poetry install -E studio
-poetry run langgraph dev
+RCAGENT_PYTHON_REFERENCE=/mnt/d/Business/Agents/RCAgent-Python go test -race ./...
 ```
 
-## 代码结构
+回放使用本机 HTTP MCP 服务重放五组固定样本，在新的输出目录生成 `comparison.md`、`comparison.json` 和各轮归档。脚本模型用于验证行为、问答精度、跨轮取证与调用次数。Python 的性能基线使用离线包里保存的验收数据。要采集当前真实模型的 Token 和缓存统计，可用 `--replay-live-model` 让 Go 使用已配置的模型，监控工具仍使用本机录制回执。
 
-| 位置 | 职责 |
-| --- | --- |
-| `graph.py`、`config/` | 图入口、模型客户端与运行配置 |
-| `workflow/`、`models/` | 主控调度、直查、批量审单、工具批次与成稿 |
-| `agents/` | 角色执行、流式模型传输、并发限制与单轮预算 |
-| `platforms/` | Native 与 Business MCP 会话、只读工具范围与资源身份校验 |
-| `workspace/`、`context/`、`skills/` | 原始证据、事实摘抄、跨轮会话和按需读取的本地指引 |
-| `frontend/` | 浏览器界面、本地 HTTP 接口和本地历史 |
-| `local_testing/` | CLI、内网预检、回放和回归 |
-
-## 基础验证
-
-在仓库根目录运行下列命令。基础测试使用脚本模型和仓库随附的测试材料。
-
-```sh
-poetry run python -m local_testing.check_core_imports
-poetry run python -m unittest discover -s local_testing/tests -v
-```
-
-## 本地归档回放
-
-在有配套历史归档的工作区运行。单元测试会在本地材料可用时执行三项 PRD46 回放。PRD53 和 PRD56 的完整回执与运行记录保存在本地 `var/`，五组标准案例的检索入口是该工作区的 `var/offline-data/README.md`。
-
-```sh
-poetry run python -m local_testing.replay_prd56
-poetry run python -m local_testing.replay_multiturn
-poetry run python -m local_testing.replay_multiturn_edges
-```
-
-代码来源见 [NOTICE.md](NOTICE.md)。
+SQLite 兼容测试以只读方式检查 Python 的历史库，在临时副本上验收读写并跨进程回读。Web 冒烟测试用固定回执验证提交、追问、轮询、取消、冲突、来源预览和分钟曲线。

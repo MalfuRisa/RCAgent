@@ -1,8 +1,0 @@
-{
-  "incident_text": "对照 client-a 到 service-a 和 service-b 的普通响应时延。给出两条路径各自的峰值、峰值前后一分钟和峰形。比较 service-a 达峰时 service-b 相比上一分钟的变化。",
-  "query_window": {
-    "start_time": 1767225600,
-    "end_time": 1767229200
-  },
-  "review_mode": "program"
-}
