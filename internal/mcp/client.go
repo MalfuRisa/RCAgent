@@ -229,6 +229,10 @@ func (c *Client) sendCancellation(original http.Header, id int64, cause error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	headers := original.Clone()
 	headers.Del("X-Request-Timeout-Ms")
+	if headers.Get("Mcp-Method") != "" {
+		headers.Set("Mcp-Method", "notifications/cancelled")
+		headers.Del("Mcp-Name")
+	}
 	c.cancellations.Add(1)
 	go func() {
 		defer c.cancellations.Done()

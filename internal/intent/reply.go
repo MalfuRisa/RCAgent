@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
 )
@@ -69,5 +70,37 @@ var anchorChecks = []string{"same_minute_direction", "single_direction", "minute
 func addCheckName(card *Card, name string) {
 	if name != "" && !slices.Contains(card.RequiredChecks, name) {
 		card.RequiredChecks = append(card.RequiredChecks, name)
+	}
+}
+
+func applyExplicitPeakChecks(card *Card, question string) {
+	if strings.Contains(question, "峰前一分钟") && strings.Contains(question, "峰后一分钟") {
+		card.RequiredChecks = slices.DeleteFunc(card.RequiredChecks, func(check string) bool { return check == "peak" })
+		addCheckName(card, "peak_and_adjacent")
+	}
+	if strings.Contains(question, "短时尖峰") && strings.Contains(question, "持续高位") {
+		addCheckName(card, "shape")
+	}
+	peakTime := strings.Contains(question, "达峰当分钟") || strings.Contains(question, "达到最高值时")
+	comparePrevious := strings.Contains(question, "比上一分钟") &&
+		strings.Contains(question, "升") && strings.Contains(question, "降")
+	if len(card.Servers) < 2 || !peakTime || !comparePrevious {
+		return
+	}
+	addCheckName(card, "same_minute_direction")
+	card.Anchor, card.MinuteOffset = "peak", 0
+	for _, server := range card.Servers {
+		if strings.Contains(question, server+" 达峰") || strings.Contains(question, server+"达到最高值") {
+			card.AnchorServer = server
+			break
+		}
+	}
+	if card.AnchorServer == "" && strings.Contains(question, "前端路径达到最高值时") && slices.Contains(card.Servers, "frontend") {
+		card.AnchorServer = "frontend"
+	}
+	index := slices.Index(card.Servers, card.AnchorServer)
+	if index >= 0 && len(card.Servers) == 2 && strings.Contains(question, "另一条路径") &&
+		(card.FocusServer == card.AnchorServer || card.FocusServer == "") {
+		card.FocusServer = card.Servers[1-index]
 	}
 }

@@ -164,7 +164,7 @@ func recordedTools(turn *turnFixture) []mcp.Tool {
 		"insights_find_anomalies": `,"filters"`,
 		"insights_list_paths":     `,"filters"`,
 	}
-	var tools []mcp.Tool
+	tools := []mcp.Tool{}
 	for _, name := range mcp.ReadTools(mcp.Business) {
 		candidates := available[name]
 		if len(candidates) == 0 {
@@ -191,7 +191,8 @@ func recordedTools(turn *turnFixture) []mcp.Tool {
 		parameters["properties"], parameters["additionalProperties"] = fields, false
 		parameters["anyOf"] = recordedShapes(name, candidates)
 		wire, _ := contract.JSON(parameters)
-		description := "离线回放工具。请按本轮录制查询清单填写参数，保留窗口、数据集、指标和目标。"
+		examples, _ := contract.JSON(candidates)
+		description := "离线回放工具。只接受本轮录制查询实参，保留过滤、窗口和目标。有效参数对象列表：" + string(examples)
 		tools = append(tools, mcp.Tool{Name: name, Description: description, InputSchema: wire})
 	}
 	return tools

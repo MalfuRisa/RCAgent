@@ -54,10 +54,18 @@ type Prior struct {
 }
 
 const cardRules = `只输出紧凑单行 JSON，省略空值。kind 为 direct_metrics、temporal_comparison、open_investigation 或 local_followup。client 字符串，servers/metrics 字符串数组。只用原题或历史确认的全名。服务路径 dataset=app-path，普通响应时延=server_response_time。granularity 为 window 或 minute。window_action 默认 inherit，另可 narrow/replace/refresh。只有改窗需填 resolved_window={start,end} Unix 秒。关键歧义填 missing_clarification。
-required_checks 是字符串数组。开放摸排仅问异常和原因时留空，未点名服务也留空。峰值及分钟用 peak；峰值及前后一分钟用 peak_and_adjacent；形态用 shape；时序曲线用 curve；单分钟用 minute；同刻升降用 same_minute_direction。anchor=peak 并给 anchor_server 全名时参考该路径峰值，峰前一分钟设 minute_offset=-1。沿用上轮所答分钟设 anchor=previous；绝对点设 anchor=absolute 和 minute（Unix 秒）。指定比较路径填 focus_server 全名。只追问已查证据用 local_followup，需要新路径则用 temporal_comparison。明确跨源联查填 join_families=true。`
+required_checks 为字符串数组。开放摸排未点名服务时留空。峰值用 peak；明确要峰值和相邻多个值才用 peak_and_adjacent；形态 shape；曲线 curve；单分钟 minute。同刻升降用 same_minute_direction：“A 达峰时 B 的升降”设 anchor=peak、anchor_server=A、focus_server=B，均为全名。“峰值前一分钟呢”仅用 minute、anchor=peak、minute_offset=-1。“刚说的那一分钟”用 minute、anchor=previous。明确给出绝对时刻才用 anchor=absolute 和 Unix 秒。纠正为“达峰当分钟”时重新设 anchor=peak、minute_offset=0，即使还要和前一分钟比。已有路径追问用 local_followup，需要新路径用 temporal_comparison。跨源联查设 join_families=true。`
 
 var fullDate = regexp.MustCompile(`(?:\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)`)
 var zone = regexp.MustCompile(`(?:[+-][0-1]\d:[0-5]\d|\dZ\b|UTC\b|Asia/Shanghai|北京时间|上海时间|东八区)`)
+var peakPreviousMinute = regexp.MustCompile(`^(?:刚才的)?(?:峰值|峰)前(?:一|1)分钟(?:呢|是多少|的值是多少)?[？?。！!]*$`)
+var percentileQueries = map[string]*regexp.Regexp{
+	"percentile95": regexp.MustCompile(`(?i)\b(?:p95|percentile95)\b|95\s*(?:%\s*)?分位`),
+	"percentile99": regexp.MustCompile(`(?i)\b(?:p99|percentile99)\b|99\s*(?:%\s*)?分位`),
+}
+
+var evidenceChecks = []string{"scope_value", "peak", "peak_and_adjacent", "minute", "same_minute_direction",
+	"single_direction", "shape", "synchrony", "curve", "coverage", "rate_at_peak"}
 
 func Resolve(ctx context.Context, model llm.Model, in contract.Input, prior Prior, dictionary Dictionary) (Card, memory.Scope, error) {
 	scope := prior.Scope
@@ -131,6 +139,11 @@ func directCard(in contract.Input, prior Prior, scope memory.Scope) (Card, bool)
 
 func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explicit contract.Window) Card {
 	question := in.Question()
+	if !explicit.Valid() && scope == prior.Scope && peakPreviousMinute.MatchString(strings.TrimSpace(question)) {
+		if neighbor, ok := previousPeakMinute(prior); ok {
+			return neighbor
+		}
+	}
 	if !slices.Contains([]Kind{Direct, Temporal, Open, Local}, c.Kind) {
 		c.Kind = Open
 	}
@@ -153,6 +166,10 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 	authorized := func(name string) bool {
 		return validName(name) && (slices.Contains(known, name) || mentions(question, name))
 	}
+	if c.Client == "" && validName(scope.Resource) &&
+		(strings.Contains(question, "该客户端") || strings.Contains(question, "这个客户端") || strings.Contains(question, "此客户端")) {
+		c.Client = scope.Resource
+	}
 	if !authorized(c.Client) {
 		c.Explore = c.Explore || c.Client != ""
 		c.Client = ""
@@ -168,6 +185,12 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 		}
 	}
 	c.Servers = servers
+	if c.Kind == Open && explicit.Valid() && c.Client != "" && len(servers) == 0 &&
+		(strings.Contains(question, "各服务") || strings.Contains(question, "各条路径")) &&
+		strings.Contains(c.MissingClarification, "服务") {
+		// The user explicitly requested discovery across the client scope.
+		c.MissingClarification = ""
+	}
 	if !authorized(c.AnchorServer) {
 		c.AnchorServer = ""
 	}
@@ -177,6 +200,18 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 	if !slices.Contains([]string{"peak", "previous", "absolute", ""}, c.Anchor) {
 		c.Anchor = ""
 	}
+	// Evidence checks are executable operations; the concept dictionary also
+	// contains navigation hints such as latency and suggested percentiles.
+	c.RequiredChecks = slices.DeleteFunc(c.RequiredChecks, func(check string) bool {
+		return !slices.Contains(evidenceChecks, check)
+	})
+	if c.Kind == Open {
+		c.Metrics = slices.DeleteFunc(c.Metrics, func(metric string) bool {
+			pattern := percentileQueries[metric]
+			return pattern != nil && !pattern.MatchString(question) && !slices.Contains(prior.Card.Metrics, metric)
+		})
+	}
+	applyExplicitPeakChecks(&c, question)
 	if c.Anchor == "" && c.Minute == 0 && slices.Contains(c.RequiredChecks, "peak") && slices.Contains(c.RequiredChecks, "minute") {
 		c.Anchor = "peak"
 	}
@@ -223,6 +258,18 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 		c.Dataset = "app-path"
 	}
 	return c
+}
+
+func previousPeakMinute(prior Prior) (Card, bool) {
+	card := prior.Card
+	if !prior.Scope.Window.Valid() || !validName(card.Client) || len(card.Servers) != 1 || len(card.Metrics) != 1 ||
+		!slices.Contains(prior.Paths, card.Servers[0]) {
+		return Card{}, false
+	}
+	return Card{Kind: Local, Client: card.Client, Dataset: card.Dataset, Servers: slices.Clone(card.Servers),
+		Metrics: slices.Clone(card.Metrics), Granularity: "minute", RequiredChecks: []string{"minute"},
+		Anchor: "peak", AnchorServer: card.Servers[0], MinuteOffset: -1, Statistic: card.Statistic,
+		WindowAction: "inherit", ResolvedWindow: prior.Scope.Window}, true
 }
 
 func jsonBody(text string) string {

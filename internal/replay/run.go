@@ -136,23 +136,35 @@ func safeOutput(input, output string) error {
 	}
 }
 func runCase(ctx context.Context, dir, output, id string, liveModel bool) (CaseResult, error) {
-	out := CaseResult{ID: id}
-	var f fixture
-	if err := decodeFile(dir, "case.json", &f); err != nil {
-		return out, err
-	}
-	if f.ID != id || len(f.Turns) == 0 {
-		return out, errors.New("case ID or turns mismatch")
+	f, err := loadFixture(dir, id)
+	if err != nil {
+		return CaseResult{ID: id}, err
 	}
 	server := &fixtureServer{dir: dir}
 	http := httptest.NewServer(server)
 	defer http.Close()
+	return runGoCase(ctx, dir, output, http.URL+"/mcp", f, server, liveModel)
+}
+
+func loadFixture(dir, id string) (fixture, error) {
+	var f fixture
+	if err := decodeFile(dir, "case.json", &f); err != nil {
+		return f, err
+	}
+	if f.ID != id || len(f.Turns) == 0 {
+		return f, errors.New("case ID or turns mismatch")
+	}
+	return f, nil
+}
+
+func runGoCase(ctx context.Context, dir, output, endpoint string, f fixture, server *fixtureServer, liveModel bool) (CaseResult, error) {
+	out := CaseResult{ID: f.ID}
 	route := func(key string) string {
 		switch key {
 		case "RCAGENT_MCP_PROFILE":
 			return "business"
 		case "RCAGENT_BUSINESS_MCP_URL":
-			return http.URL + "/mcp"
+			return endpoint
 		case "RCAGENT_WORKSPACE_ROOT":
 			return output
 		}
@@ -165,7 +177,7 @@ func runCase(ctx context.Context, dir, output, id string, liveModel bool) (CaseR
 	if err != nil {
 		return out, err
 	}
-	model := &scripted{id: id}
+	model := &scripted{id: f.ID}
 	options := engine.Options{Owner: "offline-replay"}
 	if liveModel {
 		options.Model = &recordedModel{backend: llm.ConfiguredRouter(conf), fixtures: server}

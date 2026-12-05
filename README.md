@@ -75,4 +75,10 @@ RCAGENT_PYTHON_REFERENCE=/mnt/d/Business/Agents/RCAgent-Python go test -race ./.
 
 回放使用本机 HTTP MCP 服务重放五组固定样本，在新的输出目录生成 `comparison.md`、`comparison.json` 和各轮归档。脚本模型用于验证行为、问答精度、跨轮取证与调用次数。Python 的性能基线使用离线包里保存的验收数据。要采集当前真实模型的 Token 和缓存统计，可用 `--replay-live-model` 让 Go 使用已配置的模型，监控工具仍使用本机录制回执。
 
+### 思考深度与同条件跑分
+
+`RCAGENT_LLM_THINKING` 设置通用思考深度，`RCAGENT_LLM_FAST_THINKING` 和 `RCAGENT_LLM_STRONG_THINKING` 分别覆盖通用值。可用 `off`、`low`、`medium`、`high`、`on`，留空时沿用服务端默认协议字段。阿里云 `deepseek-v4.1-flash-1017` 可用同一模型配置 Fast 为 `off`、Strong 为 `medium`。归档的 `runtime.json` 和 `result.json` 记录各轮的通道与有效模式。
+
+在进程环境配置模型端点、模型名、思考深度和 API Key 后，用 `go run ./cmd/rcagent-benchmark` 启动同条件跑分。传入 `-fixtures`、`-python-repo`、`-python` 和一个新的 `-output` 目录。用 `scripts/benchmark_report.py --help` 查看如何从实测归档生成两张对账表。WSL 三跳和两端竞态测试通过 `bash scripts/test-wsl-gateway.sh` 运行，可传入网关仓库的 WSL 路径。
+
 SQLite 兼容测试以只读方式检查 Python 的历史库，在临时副本上验收读写并跨进程回读。Web 冒烟测试用固定回执验证提交、追问、轮询、取消、冲突、来源预览和分钟曲线。
