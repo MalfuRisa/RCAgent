@@ -1,9 +1,7 @@
 # RCAgent
 
 ![Go Version](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)
-![Zero CGO](https://img.shields.io/badge/Build-CGO__ENABLED%3D0%20Single%20Binary-2ea44f)
-![Protocol](https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-6f42c1)
-![Concurrency](https://img.shields.io/badge/Tests-go%20test%20--race%20PASS-success)
+
 
 **面向 Kubernetes 与微服务可观测性场景的生产级只读故障排查 Agent 引擎。**
 
@@ -11,7 +9,7 @@ RCAgent 采用原生 Go 编写，舍弃重型图编排框架，以确定性状�
 
 | 核心指标 | 表现 |
 | --- | --- |
-| **工程体量与交付** | ~8,500 行生产 Go 代码 · 仅 2 个直接第三方依赖 · 单文件 **16~18 MB**（零 Python / Node / CGO） |
+| **工程体量与交付** | 8,500 行生产 Go 代码 · 仅 2 个直接第三方依赖 · 单文件 **16~18 MB**（零 Python / Node / CGO） |
 | **排障准确性** | 5 组基准场景 **28 / 28（100%）** 事实核对全通过，关键数值附 JSON Pointer 原文溯源 |
 | **速度与成本优化** | 同条件实测总耗时 **-54.3%（提速 2.19x）** · 总输入 Token **-57.2%** · 开放排障轮次 **减半** |
 | **多轮追问复用** | 事务型 SQLite 记忆支持 **0 次远端查询**回读历史原值，本地追问 **2.2~3.5s** 响应 |
