@@ -3,7 +3,7 @@
 ![Go Version](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)
 
 
-**面向 Kubernetes 与微服务可观测性场景的生产级只读故障排查 Agent 引擎。**
+**面向 Kubernetes 与微服务可观测性场景的生产级故障排查 Agent 引擎。**
 
 RCAgent 采用原生 Go 编写，舍弃重型图编排框架，以确定性状态机驾驭大模型推理：内置 CLI、交互式多轮终端与嵌入式本地 Web 服务，将领域词典、技能手册与前端页面全部打包为单一零外部依赖可执行文件，兼顾排障准确性、推理成本控制与分布式调用韧性。
 
