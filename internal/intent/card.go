@@ -46,11 +46,12 @@ type Card struct {
 }
 
 type Prior struct {
-	Scope  memory.Scope
-	Card   Card
-	Paths  []string
-	Minute int64
-	Tail   []contract.Object
+	Scope       memory.Scope
+	Card        Card
+	Paths       []string
+	Minute      int64
+	Tail        []contract.Object
+	Interrupted *Card `json:"interrupted_intent,omitempty"`
 }
 
 const cardRules = `只输出紧凑单行 JSON，省略空值。kind 为 direct_metrics、temporal_comparison、open_investigation 或 local_followup。client 字符串，servers/metrics 字符串数组。只用原题或历史确认的全名。服务路径 dataset=app-path，普通响应时延=server_response_time。granularity 为 window 或 minute。window_action 默认 inherit，另可 narrow/replace/refresh。只有改窗需填 resolved_window={start,end} Unix 秒。关键歧义填 missing_clarification。
@@ -109,6 +110,19 @@ func Resolve(ctx context.Context, model llm.Model, in contract.Input, prior Prio
 	if modelErr != nil {
 		card = Card{Kind: Open, Granularity: "window", WindowAction: "inherit", Client: scope.Resource}
 	}
+	if prior.Interrupted != nil {
+		switch {
+		case modelErr != nil:
+			card.MissingClarification = "请确认要续查的对象和时间窗。"
+		case card.MissingClarification == "":
+			// A bare continuation confirms the unambiguous interrupted scope.
+			candidate := *prior.Interrupted
+			card = candidate
+			card.WindowAction = "inherit"
+			card.RequiredChecks = slices.Clone(candidate.RequiredChecks)
+			card.Metrics = slices.Clone(candidate.Metrics)
+		}
+	}
 	if card.Client != "" && !dictionary.hasDataset(card.Dataset) && !KnownName(in.Question(), card.Dataset) {
 		card.Dataset = ""
 	}
@@ -157,6 +171,10 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 		c.MissingClarification = "新时间窗超出原范围。请确认要替换查询窗，还是缩小到原窗以内。"
 	}
 	known := append(slices.Clone(prior.Paths), prior.Card.Client, scope.Resource, scope.Cluster, scope.Namespace)
+	if prior.Interrupted != nil {
+		known = append(known, prior.Interrupted.Client)
+		known = append(known, prior.Interrupted.Servers...)
+	}
 	for _, key := range []string{"client", "server", "target_resource"} {
 		known = append(known, contract.String(in[key]))
 	}

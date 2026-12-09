@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
 )
@@ -13,9 +12,11 @@ import (
 // Stack keeps the frozen role prefix and complete call/receipt groups.
 // Progress is added only to the detached Request.
 type Stack struct {
-	prefix []Message
-	tools  []Tool
-	groups [][]Message
+	prefix          []Message
+	tools           []Tool
+	groups          [][]Message
+	view            [][]Message
+	progressSources SourceLookup
 }
 
 func NewStack(system, task string, tools []Tool) *Stack {
@@ -34,13 +35,16 @@ func copyTools(tools []Tool) []Tool {
 
 func (s *Stack) Request(purpose, progress string, toolsEnabled bool) Request {
 	messages := append([]Message(nil), s.prefix...)
-	for _, group := range s.groups {
+	for _, group := range s.view {
 		for _, message := range group {
 			message.Calls = append([]Call(nil), message.Calls...)
 			messages = append(messages, message)
 		}
 	}
 	if progress != "" {
+		if s.progressSources != nil {
+			progress = trimProgress(progress, s.progressSources)
+		}
 		messages = append(messages, Message{Role: "user", Content: progress})
 	}
 	choice := ""
@@ -60,16 +64,21 @@ func (s *Stack) Append(result Response, replies []Message) error {
 		}
 	}
 	first := Message{Role: "assistant", Content: result.Text, Calls: append([]Call(nil), result.Calls...)}
-	s.groups = append(s.groups, append([]Message{first}, replies...))
+	s.appendGroup(append([]Message{first}, replies...))
 	return nil
 }
 
 func (s *Stack) Follow(text string) {
-	s.groups = append(s.groups, []Message{{Role: "user", Content: text}})
+	s.appendGroup([]Message{{Role: "user", Content: text}})
+}
+
+func (s *Stack) appendGroup(group []Message) {
+	s.groups = append(s.groups, group)
+	s.view = append(s.view, group)
 }
 
 func (s *Stack) NeedsCompaction(capacity, reserve int, last Usage) bool {
-	if capacity <= 0 || len(s.groups) < 2 {
+	if capacity <= 0 || !s.HasHistory() {
 		return false
 	}
 	req := s.Request("", "", true)
@@ -77,47 +86,37 @@ func (s *Stack) NeedsCompaction(capacity, reserve int, last Usage) bool {
 	return max(len(data)/3, int(last.InputTokens))+reserve >= capacity*85/100
 }
 
-// Compact replaces only completed older exchanges. Original tool receipts
-// stay in the archive. If summarization fails, source cards replace only tool
-// contents that can still be retrieved by source ID.
-func (s *Stack) Compact(ctx context.Context, model Model) (compacted bool, mode string) {
-	if len(s.groups) < 2 {
+func (s *Stack) HasHistory() bool { return len(s.view) != 0 }
+
+// Compact compares the next wire request at each step. The original groups
+// remain available while the effective view only gets smaller.
+func (s *Stack) Compact(ctx context.Context, model Model, readable SourceLookup, capacity int, measure func(*Stack) (RequestSize, error)) (bool, string) {
+	if capacity <= 0 || !s.HasHistory() || ctx.Err() != nil {
 		return false, "none"
 	}
-	cut := len(s.groups) - 1
-	data, _ := contract.JSON(s.groups[:cut])
-	req := Request{Purpose: "compaction", Messages: []Message{
-		{Role: "system", Content: "压缩已结算消息。保留有效要求、更正、已证实原值和 source_id、缺口；摘要本身不能作原证。"},
-		{Role: "user", Content: string(data)},
-	}}
-	answer, err := model.Complete(ctx, Fast, req)
-	if err == nil && len(answer.Calls) == 0 && strings.TrimSpace(answer.Text) != "" && len(answer.Text) < len(data) {
-		s.groups = append([][]Message{{{Role: "user", Content: "旧轮摘要，可按来源回读原文：\n" + answer.Text}}}, s.groups[cut:]...)
-		return true, "summary"
+	before, err := measure(s)
+	if err != nil {
+		return false, "none"
 	}
-	mode = "none"
-	for _, group := range s.groups[:cut] {
-		for i, message := range group {
-			if message.Role != "tool" {
-				continue
-			}
-			var raw contract.Object
-			if contract.Decode([]byte(message.Content), &raw) != nil {
-				continue
-			}
-			if structured := contract.Map(raw["structuredContent"]); structured != nil {
-				raw = structured
-			}
-			id := contract.String(raw["source_id"])
-			if id == "" {
-				continue
-			}
-			card, _ := contract.JSON(contract.Object{"source_id": id, "status": raw["status"], "notice": "原文已归档，使用 read_material 读取。"})
-			if len(card) < len(message.Content) {
-				group[i].Content = string(card)
-				compacted, mode = true, "source_card_fallback"
-			}
+	local := s.LocalProjection(readable)
+	mode := "none"
+	if size, err := measure(&local); err == nil && size.SmallerThan(before) {
+		*s, before, mode = local, size, "source_cards"
+	}
+	if before.EstimatedTotalTokens < capacity*85/100 {
+		return mode != "none", mode
+	}
+	summaryCtx, cancel, ok := SummaryContext(ctx)
+	if !ok {
+		return mode != "none", mode
+	}
+	defer cancel()
+	projection, ok := s.SummaryProjection(summaryCtx, model, readable, true)
+	if ok {
+		if size, err := measure(&projection); err == nil && size.SmallerThan(before) && ctx.Err() == nil {
+			*s = projection
+			return true, "summary"
 		}
 	}
-	return compacted, mode
+	return mode != "none", mode
 }

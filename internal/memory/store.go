@@ -27,7 +27,8 @@ CREATE INDEX IF NOT EXISTS incident_first_message
 `
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	readonly bool
 }
 type Turn struct {
 	IncidentID string          `json:"incident_id"`
@@ -71,13 +72,16 @@ func Open(ctx context.Context, path string, readonly bool) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	s := &Store{db: db}
+	s := &Store{db: db, readonly: readonly}
 	if err = db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if !readonly {
-		err = s.transaction(ctx, func(conn *sql.Conn) error { _, err := conn.ExecContext(ctx, schema); return err })
+		err = s.transaction(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, schema+receiptSchema)
+			return err
+		})
 		if err != nil {
 			db.Close()
 			return nil, err

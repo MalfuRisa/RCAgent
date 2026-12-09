@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/archive"
@@ -227,4 +228,8 @@ type investigation struct {
 	usage                   []ModelUsage
 	tasks                   []TaskResult
 	cache                   map[string]archive.Source
+	recovered               map[recoveryQuery]archive.Source
+	contextRecoveries       atomic.Int32
+	contextExhausted        atomic.Bool
+	plannerContextStopped   bool
 }

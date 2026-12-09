@@ -35,14 +35,6 @@ func NewClient(model config.Model, connect, idle time.Duration) *Client {
 	}, idle: idle}
 }
 
-type HTTPError struct {
-	Status     int
-	Body       string
-	RetryAfter time.Duration
-}
-
-func (e *HTTPError) Error() string { return fmt.Sprintf("model HTTP %d: %s", e.Status, e.Body) }
-
 type wireRequest struct {
 	Request
 	EnableThinking  *bool             `json:"enable_thinking,omitempty"`
@@ -50,13 +42,16 @@ type wireRequest struct {
 	ResponseFormat  map[string]string `json:"response_format,omitempty"`
 }
 
-func (c *Client) Send(ctx context.Context, req Request) (out Response, err error) {
-	thinking := c.model.Thinking
+func effectiveThinking(model config.Model, req Request) string {
+	thinking := model.Thinking
 	if thinking != "" && req.Purpose == "intent" {
-		thinking = "off"
+		return "off"
 	}
-	defer func() { out.Thinking = thinking }()
-	req.Model, req.Stream = c.model.Name, true
+	return thinking
+}
+
+func modelRequest(model config.Model, req Request, thinking string) wireRequest {
+	req.Model, req.Stream = model.Name, true
 	req.StreamOptions = map[string]bool{"include_usage": true}
 	wire := wireRequest{Request: req}
 	if thinking != "" {
@@ -69,7 +64,30 @@ func (c *Client) Send(ctx context.Context, req Request) (out Response, err error
 			wire.ResponseFormat = map[string]string{"type": "json_object"}
 		}
 	}
-	payload, err := json.Marshal(wire)
+	return wire
+}
+
+type RequestSize struct {
+	Bytes                int `json:"request_bytes"`
+	EstimatedInputTokens int `json:"estimated_input_tokens"`
+	OutputReserve        int `json:"output_reserve"`
+	EstimatedTotalTokens int `json:"estimated_total_tokens"`
+}
+
+func (s RequestSize) SmallerThan(previous RequestSize) bool {
+	return s.Bytes < previous.Bytes && s.EstimatedTotalTokens < previous.EstimatedTotalTokens
+}
+
+func EstimateRequest(model config.Model, req Request, reserve int) (RequestSize, error) {
+	data, err := json.Marshal(modelRequest(model, req, effectiveThinking(model, req)))
+	tokens := (len(data) + 2) / 3
+	return RequestSize{len(data), tokens, reserve, tokens + reserve}, err
+}
+
+func (c *Client) Send(ctx context.Context, req Request) (out Response, err error) {
+	thinking := effectiveThinking(c.model, req)
+	defer func() { out.Thinking = thinking }()
+	payload, err := json.Marshal(modelRequest(c.model, req, thinking))
 	if err != nil {
 		return Response{}, err
 	}
@@ -96,8 +114,9 @@ func (c *Client) Send(ctx context.Context, req Request) (out Response, err error
 	defer reply.Body.Close()
 	if reply.StatusCode < 200 || reply.StatusCode >= 300 {
 		text, _ := io.ReadAll(io.LimitReader(reply.Body, 4096))
-		message := modelErrorMessage(text, c.model.APIKey)
-		httpErr := &HTTPError{reply.StatusCode, message, retryAfter(reply.Header.Get("Retry-After"))}
+		failure := parseFailure(text, c.model.APIKey)
+		httpErr := &HTTPError{Status: reply.StatusCode, Body: failure.Message, Code: failure.Code,
+			RetryAfter: retryAfter(reply.Header.Get("Retry-After"))}
 		if thinking != "" && (reply.StatusCode == 400 || reply.StatusCode == 422) {
 			return Response{}, fmt.Errorf("provider rejected request with thinking mode %q: %w", thinking, httpErr)
 		}
@@ -113,28 +132,7 @@ func (c *Client) Send(ctx context.Context, req Request) (out Response, err error
 		defer t.Stop()
 		stream = idleReader{Reader: reply.Body, timer: t, duration: c.idle}
 	}
-	return receive(ctx, sse.New(stream))
-}
-
-func modelErrorMessage(body []byte, key string) string {
-	message := strings.TrimSpace(string(body))
-	var decoded struct {
-		Error   struct{ Message string } `json:"error"`
-		Message string                   `json:"message"`
-	}
-	if json.Unmarshal(body, &decoded) == nil {
-		message = decoded.Error.Message
-		if message == "" {
-			message = decoded.Message
-		}
-		if message == "" {
-			message = "provider returned an error object"
-		}
-	}
-	if key != "" {
-		message = strings.ReplaceAll(message, key, "[REDACTED]")
-	}
-	return message
+	return receive(ctx, sse.New(stream), c.model.APIKey)
 }
 
 type idleReader struct {
@@ -185,18 +183,19 @@ type chunk struct {
 			Cached *int64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Error   json.RawMessage `json:"error"`
+	Code    json.RawMessage `json:"code"`
+	Type    string          `json:"type"`
+	Message string          `json:"message"`
 }
 
-func receive(ctx context.Context, stream *sse.Stream) (Response, error) {
+func receive(ctx context.Context, stream *sse.Stream, key string) (Response, error) {
 	var result Response
 	var text strings.Builder
 	calls := map[int]Call{}
 	var terminal error
 	for {
-		line, err := stream.Next()
+		frame, err := stream.NextFrame()
 		if err != nil {
 			if errors.Is(err, io.EOF) && result.Reason != "" {
 				break
@@ -207,16 +206,18 @@ func receive(ctx context.Context, stream *sse.Stream) (Response, error) {
 			terminal = err
 			break
 		}
-		if line == "[DONE]" {
+		if frame.Data == "[DONE]" {
 			break
 		}
 		var event chunk
-		if err = json.Unmarshal([]byte(line), &event); err != nil {
-			terminal = fmt.Errorf("invalid model event: %w", err)
-			break
-		}
-		if event.Error != nil {
-			terminal = errors.New(event.Error.Message)
+		raw := []byte(frame.Data)
+		if err = json.Unmarshal(raw, &event); err != nil {
+			if frame.Event == "error" {
+				failure := parseFailure(raw, key)
+				terminal = &failure
+			} else {
+				terminal = fmt.Errorf("invalid model event: %w", err)
+			}
 			break
 		}
 		for _, choice := range event.Choices {
@@ -246,6 +247,14 @@ func receive(ctx context.Context, stream *sse.Stream) (Response, error) {
 					result.Usage.CacheReported = true
 					break
 				}
+			}
+		}
+		explicitError := frame.Event == "error" || event.Type == "error" || (len(event.Error) != 0 && string(event.Error) != "null")
+		if explicitError || (len(event.Choices) == 0 && len(event.Code) != 0 && event.Message != "") {
+			failure := parseFailure(raw, key)
+			if explicitError || IsInputOverflow(&failure) {
+				terminal = &failure
+				break
 			}
 		}
 	}

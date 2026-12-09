@@ -89,21 +89,29 @@ func mount(a *archive.Archive, ref Reference, turn Turn, root, reference string)
 	if _, ok := a.Get(ref.ID); ok {
 		return
 	}
-	path, err := Original(root, reference, ref.ID)
+	source, err := readReference(ref, turn, root, reference)
 	if err == nil {
-		var raw []byte
-		raw, err = os.ReadFile(path)
-		if err == nil {
-			ref.Meta.ID, ref.Meta.Hash, ref.Meta.RawPath = ref.ID, ref.Hash, path
-			ref.Meta.Origin = contract.Object{"run_id": turn.RunID, "seq": turn.Seq, "message_id": turn.MessageID}
-			err = a.Mount(ref.Meta, raw)
-		}
+		err = a.Mount(source.Meta, source.Raw)
 	}
 	if err != nil {
 		_ = a.Journal.Emit("historical_source_unavailable", "system", contract.Object{
 			"source_id": ref.ID, "origin_run_id": turn.RunID,
 		})
 	}
+}
+
+func readReference(ref Reference, turn Turn, root, reference string) (archive.Source, error) {
+	path, err := Original(root, reference, ref.ID)
+	if err != nil {
+		return archive.Source{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return archive.Source{}, err
+	}
+	ref.Meta.ID, ref.Meta.Hash, ref.Meta.RawPath = ref.ID, ref.Hash, path
+	ref.Meta.Origin = contract.Object{"run_id": turn.RunID, "seq": turn.Seq, "message_id": turn.MessageID}
+	return archive.Source{Meta: ref.Meta, Raw: raw}, nil
 }
 
 func References(a *archive.Archive, conf config.Config) []Reference {

@@ -24,7 +24,7 @@ type approved struct {
 func (r *investigation) plan() {
 	consecutive := 0
 	for round := 0; round < plannerLimit && r.evidence.Err() == nil; round++ {
-		response, err := r.Complete(r.evidence, r.tier, r.stack.Request("planner", r.progress(), true))
+		response, err := r.completeEvidenceStep(r.tier, r.stack, "planner", r.progress(), "", "planner-partial.md")
 		if err != nil {
 			if response.Text != "" {
 				_ = r.archive.SaveText("planner-partial.md", response.Text)
@@ -69,8 +69,7 @@ func (r *investigation) plan() {
 			consecutive = 0
 		}
 		if r.stack.NeedsCompaction(r.service.Config.ContextTokens, r.service.Config.OutputReserve, response.Usage) {
-			compacted, mode := r.stack.Compact(r.evidence, r)
-			r.emit("context_compacted", "planner", contract.Object{"compacted": compacted, "mode": mode, "summary": mode == "summary"})
+			r.compactEvidence(r.tier, r.stack, "planner", r.progress(), "")
 		}
 	}
 	if r.evidence.Err() == nil {

@@ -286,22 +286,41 @@ func (r *Run) Send(ctx context.Context, p *Prepared, started func(queryID string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	check, err := r.claimPrepared(p)
+	if err != nil {
+		return nil, err
+	}
+	return r.transports[check.family].Call(ctx, check.name, check.args, started)
+}
+
+// UseLocalResult applies the same execution authorization as Send without
+// taking a transport slot. The evidence owner verifies query equivalence.
+func (r *Run) UseLocalResult(ctx context.Context, p *Prepared) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := r.claimPrepared(p)
+	return err
+}
+
+func (r *Run) claimPrepared(p *Prepared) (*Prepared, error) {
+	if p == nil || p.run != r {
+		return nil, reject("execution_context_required", "call was not approved in this run")
+	}
 	check, err := r.Prepare(p.taskID, p.name, p.args)
 	if err != nil {
 		return nil, err
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	e := r.tasks[p.taskID]
 	if !e.active || (e.Role == "planner" && e.directSent) {
-		r.mu.Unlock()
 		return nil, reject("execution_context_required", "task ended or direct authorization was consumed")
 	}
 	if e.Role == "planner" {
 		e.directSent = true
 	}
-	t := r.transports[p.family]
-	r.mu.Unlock()
-	return t.Call(ctx, p.name, check.args, started)
+	return check, nil
 }
 
 func (r *Run) RecordNative(taskID, sourceID, name string, args contract.Object, raw json.RawMessage) {

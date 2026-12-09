@@ -20,6 +20,8 @@ import (
 func (r *investigation) run() (Delivery, memory.Saved) {
 	r.emit("run_started", "system", contract.Object{"turn_seq": r.admission.Seq})
 	r.prior = r.history()
+	interrupted := r.interruptedReceipts()
+	r.resolveContinuation(interrupted)
 	var err error
 	r.card, r.scope, err = intent.Resolve(r.evidence, r, r.input, r.prior, r.service.dict)
 	if err != nil {
@@ -38,6 +40,7 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 	}
 	if r.card.WindowAction != "refresh" {
 		memory.MountHistory(r.archive, r.admission.History, r.scope, r.service.Config, r.service.PythonReference)
+		r.mountInterrupted(interrupted)
 	}
 	r.tier = llm.Fast
 	r.updateEvidence()
@@ -101,10 +104,14 @@ func (r *investigation) finish() (Delivery, memory.Saved) {
 	if errors.Is(r.evidence.Err(), context.DeadlineExceeded) {
 		r.emit("evidence_phase_expired", "system", contract.Object{"verified_cards": len(r.result.Cards)})
 	}
-	progress := r.closeoutContext()
 	var draft string
 	var err error
-	if r.write.Err() == nil {
+	contextLimited := r.plannerContextStopped || (r.contextExhausted.Load() && !r.ready())
+	if contextLimited && r.evidence.Err() == nil {
+		r.limits = append(r.limits, "模型输入超过上下文上限，已用程序整理核实结果，尚未完成的检查见证据缺口。")
+	}
+	if r.write.Err() == nil && !contextLimited {
+		progress := r.closeoutContext()
 		purpose := "draft"
 		if r.input["review_mode"] == "focused" {
 			purpose = "focused_review"
@@ -112,6 +119,10 @@ func (r *investigation) finish() (Delivery, memory.Saved) {
 		}
 		response, modelErr := r.Complete(r.write, r.tier, r.stack.Request(purpose, progress, false))
 		draft, err = strings.TrimSpace(response.Text), modelErr
+		if llm.IsInputOverflow(err) && r.write.Err() == nil {
+			r.contextExhausted.Store(true)
+			r.limits = append(r.limits, "成稿输入超过上下文上限，已核实数据和待查项见下方。")
+		}
 		if len(response.Calls) > 0 && err == nil {
 			err = errors.New("closeout returned tool calls")
 		}
@@ -256,7 +267,7 @@ func (r *investigation) history() intent.Prior {
 			summaries = append(summaries, projectTurn(row, 900))
 		}
 		if payload, _ := contract.JSON(summaries); r.service.Config.ContextTokens > 0 && len(payload)/3 > r.service.Config.ContextTokens/3 {
-			res, err := r.Complete(r.evidence, llm.Fast, llm.Request{Purpose: "incident_compaction", Messages: []llm.Message{
+			res, err := r.Complete(r.evidence, llm.Strong, llm.Request{Purpose: "incident_compaction", Messages: []llm.Message{
 				{Role: "system", Content: "压缩已交付轮次。提取任务范围、更正、缺口及原文来源，摘要供导航。"},
 				{Role: "user", Content: string(payload)}}})
 			if err == nil && len(res.Calls) == 0 && res.Text != "" {
@@ -282,6 +293,10 @@ func projectTurn(row memory.Turn, limit int) contract.Object {
 }
 func (r *investigation) applyFailure(reason error) {
 	r.emit("planner_interrupted", "planner", contract.Object{"error": reason.Error()})
+	if llm.IsInputOverflow(reason) {
+		r.plannerContextStopped = true
+		return
+	}
 	if r.evidence.Err() == nil {
 		r.limits = append(r.limits, "调查主控中断，保留已收到的监控资料。")
 	}

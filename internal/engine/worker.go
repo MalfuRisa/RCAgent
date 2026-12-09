@@ -45,12 +45,16 @@ func (r *investigation) worker(spec TaskSpec) (out TaskResult) {
 	}
 	stack := llm.NewStack(workerRules, workerContext(spec, r.card.Metrics), tools)
 	tier, blocked := llm.Fast, 0
+	partialPath := "tasks/" + spec.ID + "-partial.md"
 	for round := 0; round < 7 && r.evidence.Err() == nil; round++ {
-		answer, err := r.Complete(r.evidence, tier, stack.Request("worker", workerProgress(out), true))
+		answer, err := r.completeEvidenceStep(tier, stack, "worker", workerProgress(out), spec.ID, partialPath)
 		if err != nil {
 			out.Error = err.Error()
 			if answer.Text != "" {
-				_ = r.archive.SaveText("tasks/"+spec.ID+"-partial.md", answer.Text)
+				_ = r.archive.SaveText(partialPath, answer.Text)
+			}
+			if llm.IsInputOverflow(err) && len(out.Sources) > 0 {
+				out.Status = "partial"
 			}
 			break
 		}
@@ -97,8 +101,7 @@ func (r *investigation) worker(spec TaskSpec) (out TaskResult) {
 			stack = llm.NewStack(workerRules, workerContext(spec, r.card.Metrics), tools)
 		}
 		if stack.NeedsCompaction(r.service.Config.ContextTokens, r.service.Config.OutputReserve, answer.Usage) {
-			compacted, mode := stack.Compact(r.evidence, r)
-			r.emit("context_compacted", "worker", contract.Object{"task_id": spec.ID, "compacted": compacted, "mode": mode, "summary": mode == "summary"})
+			r.compactEvidence(tier, stack, "worker", workerProgress(out), spec.ID)
 		}
 	}
 	if r.evidence.Err() != nil {
@@ -192,6 +195,15 @@ func (r *investigation) workerBatch(spec TaskSpec, calls []llm.Call) ([]llm.Mess
 
 func (r *investigation) fetch(ctx context.Context, id, role, name string, p *mcp.Prepared) (archive.Source, error) {
 	args := p.Arguments()
+	if source := r.recoveredResult(p.Family(), name, args); source.ID != "" {
+		if err := r.mcp.UseLocalResult(ctx, p); err != nil {
+			return archive.Source{}, err
+		}
+		r.count(func(c *Counts) { c.HistoryHits++ })
+		r.emit("interrupted_query_reused", role, contract.Object{"task_id": id, "tool": name, "source_id": source.ID,
+			"origin_run_id": source.Origin["run_id"], "mcp_call_started": false})
+		return source, nil
+	}
 	encoded, _ := contract.JSON(args)
 	cacheKey := string(p.Family()) + "/" + name + "/" + string(encoded)
 	if p.Family() == mcp.Business && (name == "insights_catalog" || name == "insights_status") {
@@ -240,6 +252,7 @@ func (r *investigation) fetch(ctx context.Context, id, role, name string, p *mcp
 		r.emit("source_archive_failed", role, contract.Object{"task_id": id, "tool": name, "error": storeErr.Error()})
 		return source, errors.Join(err, storeErr)
 	}
+	r.commitReceipt(ctx, role, source)
 	if status == "ok" && p.Family() == mcp.Native {
 		r.mcp.RecordNative(id, source.ID, name, args, source.Raw)
 	}

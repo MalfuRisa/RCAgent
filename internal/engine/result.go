@@ -143,7 +143,7 @@ func (r *investigation) count(update func(*Counts)) {
 func (r *investigation) completeReport(narrative, status, reason, source string) (Delivery, memory.Saved) {
 	answer := "completed"
 	evidence := "checked"
-	if status != "completed" || source == "program_partial" {
+	if status != "completed" || source == "program_partial" || (r.contextExhausted.Load() && !r.ready()) {
 		answer = "partial"
 	}
 	if len(r.result.Missing) > 0 {
@@ -198,7 +198,7 @@ func (r *investigation) completeReport(narrative, status, reason, source string)
 		TokenUsage: sumUsage(r.usage), DraftTokenUsage: sumUsage(slices.DeleteFunc(slices.Clone(r.usage), func(v ModelUsage) bool {
 			return v.Role != "draft" && v.Role != "focused_review"
 		})), Intent: r.card}
-	report.Body = markdown(narrative, r.result.Cards, report.Limitations)
+	report.Body = markdown(narrative, r.result.Cards, report.Limitations) + interruptionOrigins(historical)
 	refs := []contract.Object{}
 	for _, p := range r.result.Cards {
 		refs = append(refs, contract.Object{"source_id": p.SourceID, "pointer": p.Pointer, "minute": p.Timestamp, "purpose": p.Kind})
@@ -214,6 +214,21 @@ func (r *investigation) completeReport(narrative, status, reason, source string)
 	saved := memory.Saved{Frame: frame, Body: narrative, Pending: pending, Refs: memory.References(r.archive, r.service.Config),
 		EvidenceRefs: refs, Checks: []contract.Object{}, Archive: r.archive.Root}
 	return Delivery{report, r.archive.Root, turn.RunID, turn.IncidentID, turn.MessageID, status}, saved
+}
+
+func interruptionOrigins(sources []archive.Meta) string {
+	var body strings.Builder
+	for _, source := range sources {
+		if source.Origin["interrupted"] != true {
+			continue
+		}
+		if body.Len() == 0 {
+			body.WriteString("\n\n## 中断轮次的证据来源\n\n")
+		}
+		fmt.Fprintf(&body, "- `%s` 来自运行 `%s`，第 %v 轮。\n",
+			source.ID, contract.String(source.Origin["run_id"]), source.Origin["seq"])
+	}
+	return strings.TrimRight(body.String(), "\n")
 }
 func markdown(narrative string, cards []archive.EvidenceCard, limitations []string) string {
 	if len(cards) == 0 && len(limitations) == 0 {

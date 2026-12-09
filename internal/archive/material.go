@@ -85,6 +85,17 @@ type ReadRequest struct {
 	MaxChars int    `json:"max_chars"`
 }
 
+func (a *Archive) CanRead(id, pointer string) bool {
+	a.mu.RLock()
+	source, ok := a.sources[id]
+	a.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	_, err := Pointer(source.Raw, pointer)
+	return err == nil
+}
+
 func (a *Archive) Read(req ReadRequest) (contract.Object, error) {
 	if req.Offset < 0 || req.Limit <= 0 || req.MaxChars <= 0 {
 		return nil, errors.New("offset >= 0, limit and max_chars > 0 required")

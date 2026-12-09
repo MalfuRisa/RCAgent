@@ -53,7 +53,7 @@ func (r *Router) Complete(ctx context.Context, tier Tier, req Request) (Response
 		if err == nil {
 			return result, nil
 		}
-		if result.Text != "" || len(result.Calls) > 0 || ctx.Err() != nil {
+		if result.Text != "" || len(result.Calls) > 0 || ctx.Err() != nil || IsInputOverflow(err) {
 			return result, err
 		}
 		var httpErr *HTTPError

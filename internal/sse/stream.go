@@ -18,26 +18,40 @@ func New(r io.Reader) *Stream {
 }
 
 func (s *Stream) Next() (string, error) {
+	frame, err := s.NextFrame()
+	return frame.Data, err
+}
+
+type Frame struct {
+	Event string
+	Data  string
+}
+
+func (s *Stream) NextFrame() (Frame, error) {
 	var data []string
+	var event string
 	for s.lines.Scan() {
 		line := strings.TrimPrefix(s.lines.Text(), "\ufeff")
 		if line == "" {
 			if len(data) != 0 {
-				return strings.Join(data, "\n"), nil
+				return Frame{event, strings.Join(data, "\n")}, nil
 			}
+			event = ""
 			continue
 		}
 		if value, ok := strings.CutPrefix(line, "data:"); ok {
 			data = append(data, strings.TrimPrefix(value, " "))
 		} else if line == "data" {
 			data = append(data, "")
+		} else if value, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimPrefix(value, " ")
 		}
 	}
 	if err := s.lines.Err(); err != nil {
-		return "", err
+		return Frame{}, err
 	}
 	if len(data) != 0 {
-		return strings.Join(data, "\n"), nil
+		return Frame{event, strings.Join(data, "\n")}, nil
 	}
-	return "", io.EOF
+	return Frame{}, io.EOF
 }

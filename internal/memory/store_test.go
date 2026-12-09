@@ -116,6 +116,11 @@ func TestPythonWorkspaceCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := deliveredSample(t, ro)
+	current := rows[len(rows)-1]
+	current.Seq++
+	if receipts, err := ro.InterruptedReceipts(ctx, current); err != nil || len(receipts) != 0 {
+		t.Fatalf("legacy readonly database returned %d recovery receipts: %v", len(receipts), err)
+	}
 	if _, err := ro.db.ExecContext(ctx, "CREATE TABLE rejected_probe (id TEXT)"); err == nil {
 		t.Fatal("sample opened writable")
 	}
