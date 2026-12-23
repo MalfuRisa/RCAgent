@@ -84,10 +84,12 @@ type Run struct {
 	namespaces []string
 	slots      chan struct{}
 	transports map[Family]Transport
-	mu         sync.Mutex
-	defs       map[Family]map[string]compiled
-	tasks      map[string]*execution
-	proof      map[string]map[string][]int64
+	mu          sync.Mutex
+	defs        map[Family]map[string]compiled
+	tasks       map[string]*execution
+	proof       map[string]map[string][]int64
+	activeSlots int
+	peakSlots   int
 }
 
 func NewRun(profile string, w contract.Window, namespaces []string, transports map[Family]Transport, slots chan struct{}) *Run {
@@ -272,17 +274,42 @@ func (r *Run) Prepare(taskID, name string, args contract.Object) (*Prepared, err
 
 func (p *Prepared) Arguments() contract.Object { return maps.Clone(p.args) }
 func (p *Prepared) Family() Family             { return p.family }
+func (p *Prepared) Name() string               { return p.name }
 
-func (r *Run) Send(ctx context.Context, p *Prepared, started func(queryID string)) (json.RawMessage, error) {
-	if p == nil || p.run != r {
-		return nil, reject("execution_context_required", "call was not approved in this run")
-	}
+// PeakSlots returns the maximum concurrent transport slots occupied during this run.
+func (r *Run) PeakSlots() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.peakSlots
+}
+
+// AcquireSlot reserves one transport concurrency slot until the returned
+// release function is called.
+func (r *Run) AcquireSlot(ctx context.Context) (func(), error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case r.slots <- struct{}{}:
 	}
-	defer func() { <-r.slots }()
+	r.mu.Lock()
+	r.activeSlots++
+	if r.activeSlots > r.peakSlots {
+		r.peakSlots = r.activeSlots
+	}
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.activeSlots--
+			r.mu.Unlock()
+			<-r.slots
+		})
+	}, nil
+}
+
+// SendClaimed validates execution authority and sends on an already-acquired slot.
+func (r *Run) SendClaimed(ctx context.Context, p *Prepared, started func(queryID string)) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -291,6 +318,18 @@ func (r *Run) Send(ctx context.Context, p *Prepared, started func(queryID string
 		return nil, err
 	}
 	return r.transports[check.family].Call(ctx, check.name, check.args, started)
+}
+
+func (r *Run) Send(ctx context.Context, p *Prepared, started func(queryID string)) (json.RawMessage, error) {
+	if p == nil || p.run != r {
+		return nil, reject("execution_context_required", "call was not approved in this run")
+	}
+	release, err := r.AcquireSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return r.SendClaimed(ctx, p, started)
 }
 
 // UseLocalResult applies the same execution authorization as Send without

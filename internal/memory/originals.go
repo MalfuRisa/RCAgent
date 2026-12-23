@@ -1,7 +1,7 @@
 package memory
 
 import (
-	"os"
+	"context"
 	"slices"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/archive"
@@ -65,6 +65,10 @@ func RouteMatches(meta archive.Meta, conf config.Config) bool {
 }
 
 func MountHistory(a *archive.Archive, turns []Turn, scope Scope, conf config.Config, reference string) {
+	(*Store)(nil).MountHistory(context.Background(), a, turns, scope, conf, reference)
+}
+
+func (s *Store) MountHistory(ctx context.Context, a *archive.Archive, turns []Turn, scope Scope, conf config.Config, reference string) {
 	if !scope.Window.Valid() || (scope.Namespace != "" && !slices.Contains(conf.Namespaces, "*") && !slices.Contains(conf.Namespaces, scope.Namespace)) {
 		return
 	}
@@ -80,16 +84,16 @@ func MountHistory(a *archive.Archive, turns []Turn, scope Scope, conf config.Con
 				(prior.Window != scope.Window && ref.Meta.Tool != "insights_metric_history") {
 				continue
 			}
-			mount(a, ref, turn, saved.Archive, reference)
+			s.mount(ctx, a, ref, turn, saved.Archive, reference)
 		}
 	}
 }
 
-func mount(a *archive.Archive, ref Reference, turn Turn, root, reference string) {
+func (s *Store) mount(ctx context.Context, a *archive.Archive, ref Reference, turn Turn, root, reference string) {
 	if _, ok := a.Get(ref.ID); ok {
 		return
 	}
-	source, err := readReference(ref, turn, root, reference)
+	source, err := s.readReference(ctx, ref, turn, root, reference)
 	if err == nil {
 		err = a.Mount(source.Meta, source.Raw)
 	}
@@ -98,20 +102,6 @@ func mount(a *archive.Archive, ref Reference, turn Turn, root, reference string)
 			"source_id": ref.ID, "origin_run_id": turn.RunID,
 		})
 	}
-}
-
-func readReference(ref Reference, turn Turn, root, reference string) (archive.Source, error) {
-	path, err := Original(root, reference, ref.ID)
-	if err != nil {
-		return archive.Source{}, err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return archive.Source{}, err
-	}
-	ref.Meta.ID, ref.Meta.Hash, ref.Meta.RawPath = ref.ID, ref.Hash, path
-	ref.Meta.Origin = contract.Object{"run_id": turn.RunID, "seq": turn.Seq, "message_id": turn.MessageID}
-	return archive.Source{Meta: ref.Meta, Raw: raw}, nil
 }
 
 func References(a *archive.Archive, conf config.Config) []Reference {

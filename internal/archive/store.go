@@ -23,19 +23,20 @@ var sourceID = regexp.MustCompile(`^source_[a-f0-9]{32}$`)
 func ValidSourceID(id string) bool { return sourceID.MatchString(id) }
 
 type Meta struct {
-	ID           string          `json:"source_id"`
-	Tool         string          `json:"tool_name"`
-	Status       string          `json:"status"`
-	Family       string          `json:"mcp_source"`
-	QueryID      string          `json:"query_id,omitempty"`
-	CancelReason string          `json:"cancel_reason,omitempty"`
-	Arguments    contract.Object `json:"arguments"`
-	Context      contract.Object `json:"source_context,omitempty"`
-	RawPath      string          `json:"raw_path"`
-	Origin       contract.Object `json:"origin,omitempty"`
-	Hash         string          `json:"sha256,omitempty"`
-	FinishedAt   float64         `json:"finished_at"`
-	RecordedID   string          `json:"recorded_source_id,omitempty"`
+	ID             string          `json:"source_id"`
+	StorageVersion int             `json:"storage_version,omitempty"`
+	Tool           string          `json:"tool_name"`
+	Status         string          `json:"status"`
+	Family         string          `json:"mcp_source"`
+	QueryID        string          `json:"query_id,omitempty"`
+	CancelReason   string          `json:"cancel_reason,omitempty"`
+	Arguments      contract.Object `json:"arguments"`
+	Context        contract.Object `json:"source_context,omitempty"`
+	RawPath        string          `json:"raw_path"`
+	Origin         contract.Object `json:"origin,omitempty"`
+	Hash           string          `json:"sha256,omitempty"`
+	FinishedAt     float64         `json:"finished_at"`
+	RecordedID     string          `json:"recorded_source_id,omitempty"`
 }
 type Source struct {
 	Meta
@@ -67,9 +68,12 @@ func Open(root string, identity Event, redact Redactor, started time.Time) (*Arc
 	return &Archive{Root: root, Redact: redact, Journal: j, sources: map[string]Source{}}, nil
 }
 
-func (a *Archive) Store(meta Meta, raw json.RawMessage) (Source, error) {
-	meta.ID = contract.ID("source")
-	meta.RawPath = filepath.Join(a.Root, "sources", meta.ID+".json")
+// Prepare assigns source identity, redacts the payload and metadata, and
+// hashes the clean bytes without writing files or publishing into memory.
+func (a *Archive) Prepare(meta Meta, raw json.RawMessage) (Source, error) {
+	if !ValidSourceID(meta.ID) {
+		meta.ID = contract.ID("source")
+	}
 	meta.FinishedAt = float64(time.Now().UnixNano()) / 1e9
 	clean, err := a.Redact.Raw(raw)
 	if err != nil {
@@ -80,15 +84,57 @@ func (a *Archive) Store(meta Meta, raw json.RawMessage) (Source, error) {
 	if err != nil {
 		return Source{}, err
 	}
-	if err = AtomicWrite(meta.RawPath, clean); err != nil {
+	return Source{meta, clean}, nil
+}
+
+// ExportOriginal writes the redacted original to disk as an explicit export.
+func (a *Archive) ExportOriginal(source Source) (string, error) {
+	if !ValidSourceID(source.ID) {
+		return "", errors.New("invalid source ID for export")
+	}
+	path := filepath.Join(a.Root, "sources", source.ID+".json")
+	if err := AtomicWrite(path, source.Raw); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// Publish exposes a committed source to in-memory readers in the run.
+func (a *Archive) Publish(source Source) Source {
+	stored := Source{copyMeta(source.Meta), slices.Clone(source.Raw)}
+	a.mu.Lock()
+	if _, exists := a.sources[stored.ID]; !exists {
+		a.order = append(a.order, stored.ID)
+	}
+	a.sources[stored.ID] = stored
+	a.mu.Unlock()
+	return copied(stored)
+}
+
+// SetExportPath records a verified disk export path on an already published source.
+func (a *Archive) SetExportPath(id, path string) Source {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.sources[id]
+	if !ok {
+		return Source{}
+	}
+	s.Meta.RawPath = path
+	a.sources[id] = s
+	return copied(s)
+}
+
+func (a *Archive) Store(meta Meta, raw json.RawMessage) (Source, error) {
+	source, err := a.Prepare(meta, raw)
+	if err != nil {
 		return Source{}, err
 	}
-	source := Source{meta, clean}
-	a.mu.Lock()
-	a.sources[meta.ID] = source
-	a.order = append(a.order, meta.ID)
-	a.mu.Unlock()
-	return copied(source), nil
+	path, err := a.ExportOriginal(source)
+	if err != nil {
+		return Source{}, err
+	}
+	source.Meta.RawPath = path
+	return a.Publish(source), nil
 }
 
 func cleanMeta(meta Meta, redact Redactor) (Meta, error) {
@@ -124,6 +170,10 @@ func (a *Archive) Mount(meta Meta, raw json.RawMessage) error {
 		a.order = append(a.order, meta.ID)
 	}
 	return nil
+}
+
+func (s Source) Clone() Source {
+	return copied(s)
 }
 
 func copied(s Source) Source {
@@ -200,6 +250,10 @@ func (a *Archive) path(name string) (string, error) {
 }
 
 func (a *Archive) Search(query, scope string) contract.Object {
+	return a.SearchScoped(query, scope, nil)
+}
+
+func (a *Archive) SearchScoped(query, scope string, visible func(string) bool) contract.Object {
 	if scope == "" {
 		scope = "current"
 	}
@@ -211,12 +265,15 @@ func (a *Archive) Search(query, scope string) contract.Object {
 	}
 	query = strings.ToLower(query)
 	var hits []contract.Object
-	visible := 0
+	visibleCount := 0
 	for _, s := range a.All() {
+		if visible != nil && !visible(s.ID) {
+			continue
+		}
 		if (len(s.Origin) != 0) != historical {
 			continue
 		}
-		visible++
+		visibleCount++
 		if !strings.Contains(strings.ToLower(string(s.Raw)), query) || len(hits) == 20 {
 			continue
 		}
@@ -232,7 +289,7 @@ func (a *Archive) Search(query, scope string) contract.Object {
 	if historical {
 		result["historical"] = true
 	}
-	if visible == 0 {
+	if visibleCount == 0 {
 		result["notice"] = "当前材料集为空，请直接查监控或派工"
 	}
 	return result

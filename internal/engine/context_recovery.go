@@ -1,14 +1,14 @@
 package engine
 
 import (
+	"context"
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
 	"github.com/MalfuRisa/RCAgent-Go/internal/llm"
 )
 
 const maxContextRecoveries = 2
 
-func (r *investigation) completeEvidenceStep(tier llm.Tier, stack *llm.Stack, role, progress, taskID, partialPath string) (llm.Response, error) {
-	ctx := r.evidence
+func (r *investigation) completeEvidenceStep(ctx context.Context, tier llm.Tier, stack *llm.Stack, role, progress, taskID, partialPath string) (llm.Response, error) {
 	request := stack.Request(role, progress, true)
 	answer, err := r.Complete(ctx, tier, request)
 	if !llm.IsInputOverflow(err) {
@@ -26,14 +26,14 @@ func (r *investigation) completeEvidenceStep(tier llm.Tier, stack *llm.Stack, ro
 		}
 		var projection llm.Stack
 		if strategy == "source_cards" {
-			projection = stack.LocalProjection(r.archive.CanRead)
+			projection = stack.LocalProjectionWithFacts(r.archive.CanRead)
 		} else {
-			projection, reason = r.summarizeForRecovery(stack, claimed)
+			projection, reason = r.summarizeForRecovery(ctx, stack, claimed)
 			if reason != "" {
 				break
 			}
 		}
-		small := projection.Request(role, progress, true)
+		small := projection.Request(role, projectedProgress(&projection, progress), true)
 		after, afterErr := r.evidenceRequestSize(tier, small)
 		shrank := afterErr == nil && after.SmallerThan(before)
 		details := contract.Object{"task_id": taskID, "tier": tier, "strategy": strategy, "before": before, "after": after, "shrank": shrank}
@@ -88,11 +88,11 @@ func (r *investigation) completeEvidenceStep(tier llm.Tier, stack *llm.Stack, ro
 	return answer, err
 }
 
-func (r *investigation) summarizeForRecovery(stack *llm.Stack, claimed bool) (llm.Stack, string) {
+func (r *investigation) summarizeForRecovery(parent context.Context, stack *llm.Stack, claimed bool) (llm.Stack, string) {
 	if !stack.HasHistory() {
 		return llm.Stack{}, "insufficient_reduction"
 	}
-	ctx, cancel, ok := llm.SummaryContext(r.evidence)
+	ctx, cancel, ok := llm.SummaryContext(parent)
 	if !ok {
 		return llm.Stack{}, "stage_budget"
 	}
@@ -120,12 +120,37 @@ func recoveryStatus(phaseErr, err error) string {
 	}
 }
 
-func (r *investigation) compactEvidence(tier llm.Tier, stack *llm.Stack, role, progress, taskID string) {
+func (r *investigation) compactEvidence(ctx context.Context, tier llm.Tier, stack *llm.Stack, role, progress, taskID string) {
 	measure := func(view *llm.Stack) (llm.RequestSize, error) {
-		return r.evidenceRequestSize(tier, view.Request(role, progress, true))
+		return r.evidenceRequestSize(tier, view.Request(role, projectedProgress(view, progress), true))
 	}
-	compacted, mode := stack.Compact(r.evidence, r, r.archive.CanRead, r.service.Config.ContextTokens, measure)
+	compacted, mode := stack.Compact(ctx, r, r.archive.CanRead, r.service.Config.ContextTokens, measure)
 	r.emit("context_compacted", role, contract.Object{"task_id": taskID, "compacted": compacted, "mode": mode, "summary": mode == "summary"})
+}
+
+// Re-evaluate detached progress after the projected history has been rebuilt.
+func projectedProgress(view *llm.Stack, progress string) string {
+	var o contract.Object
+	if contract.Decode([]byte(progress), &o) != nil || o["verified_facts_delta"] == nil {
+		return progress
+	}
+	ids := view.VisibleFactIDs()
+	var remaining []any
+	for _, f := range contract.List(o["verified_facts_delta"]) {
+		if !ids[contract.String(contract.Map(f)["fact_id"])] {
+			remaining = append(remaining, f)
+		}
+	}
+	if len(remaining) == 0 {
+		delete(o, "verified_facts_delta")
+	} else {
+		o["verified_facts_delta"] = remaining
+	}
+	b, err := contract.JSON(o)
+	if err != nil {
+		return progress
+	}
+	return string(b)
 }
 
 func (r *investigation) evidenceRequestSize(tier llm.Tier, request llm.Request) (llm.RequestSize, error) {

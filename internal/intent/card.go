@@ -42,6 +42,7 @@ type Card struct {
 	MinuteOffset         int             `json:"minute_offset,omitempty"`
 	Statistic            string          `json:"statistic,omitempty"`
 	JoinFamilies         bool            `json:"join_families,omitempty"`
+	CalculationRequired  bool            `json:"calculation_required,omitempty"`
 	Structured           bool            `json:"-"`
 }
 
@@ -55,7 +56,7 @@ type Prior struct {
 }
 
 const cardRules = `只输出紧凑单行 JSON，省略空值。kind 为 direct_metrics、temporal_comparison、open_investigation 或 local_followup。client 字符串，servers/metrics 字符串数组。只用原题或历史确认的全名。服务路径 dataset=app-path，普通响应时延=server_response_time。granularity 为 window 或 minute。window_action 默认 inherit，另可 narrow/replace/refresh。只有改窗需填 resolved_window={start,end} Unix 秒。关键歧义填 missing_clarification。
-required_checks 为字符串数组。开放摸排未点名服务时留空。峰值用 peak；明确要峰值和相邻多个值才用 peak_and_adjacent；形态 shape；曲线 curve；单分钟 minute。同刻升降用 same_minute_direction：“A 达峰时 B 的升降”设 anchor=peak、anchor_server=A、focus_server=B，均为全名。“峰值前一分钟呢”仅用 minute、anchor=peak、minute_offset=-1。“刚说的那一分钟”用 minute、anchor=previous。明确给出绝对时刻才用 anchor=absolute 和 Unix 秒。纠正为“达峰当分钟”时重新设 anchor=peak、minute_offset=0，即使还要和前一分钟比。已有路径追问用 local_followup，需要新路径用 temporal_comparison。跨源联查设 join_families=true。`
+required_checks 为字符串数组。开放摸排未点名服务时留空。峰值用 peak；明确要峰值和相邻多个值才用 peak_and_adjacent；形态 shape；曲线 curve；单分钟 minute。同刻升降用 same_minute_direction：“A 达峰时 B 的升降”设 anchor=peak、anchor_server=A、focus_server=B，均为全名。“峰值前一分钟呢”仅用 minute、anchor=peak、minute_offset=-1。“刚说的那一分钟”用 minute、anchor=previous。明确给出绝对时刻才用 anchor=absolute 和 Unix 秒。纠正为“达峰当分钟”时重新设 anchor=peak、minute_offset=0，即使还要和前一分钟比。已有路径追问用 local_followup，需要新路径用 temporal_comparison。跨源联查设 join_families=true。需要对已观测曲线/样本做筛选、排除极值、聚合、对比（delta/ratio/change_pct）或单位换算等二次计算时，设 calculation_required=true。`
 
 var fullDate = regexp.MustCompile(`(?:\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)`)
 var zone = regexp.MustCompile(`(?:[+-][0-1]\d:[0-5]\d|\dZ\b|UTC\b|Asia/Shanghai|北京时间|上海时间|东八区)`)
@@ -63,6 +64,23 @@ var peakPreviousMinute = regexp.MustCompile(`^(?:刚才的)?(?:峰值|峰)前(?:
 var percentileQueries = map[string]*regexp.Regexp{
 	"percentile95": regexp.MustCompile(`(?i)\b(?:p95|percentile95)\b|95\s*(?:%\s*)?分位`),
 	"percentile99": regexp.MustCompile(`(?i)\b(?:p99|percentile99)\b|99\s*(?:%\s*)?分位`),
+}
+
+var calculationQueries = []*regexp.Regexp{
+	regexp.MustCompile(`(?:去掉|剔除|排除).{0,20}(?:最高|最大|最慢|最低|最小|前.{0,6}个|峰值)`),
+	regexp.MustCompile(`(?:剩下|剩余|其余|剔除后|排除后|筛选后).{0,20}(?:平均|均值|总和|求和|最大|最小)`),
+	regexp.MustCompile(`(?:下降|上升|降低|升高|减少|增加|变化).{0,8}(?:百分比|百分之|比例)`),
+	regexp.MustCompile(`变化率|加权平均|请求加权|单位换算|(?:换算|转换)(?:成|为)`),
+	regexp.MustCompile(`(?i)(?:exclude|excluding|drop|filter out).{0,24}(?:highest|slowest|lowest)|change_pct|percentage change|weighted (?:mean|average)`),
+}
+
+func detectCalculationRequired(question string) bool {
+	for _, p := range calculationQueries {
+		if p.MatchString(question) {
+			return true
+		}
+	}
+	return false
 }
 
 var evidenceChecks = []string{"scope_value", "peak", "peak_and_adjacent", "minute", "same_minute_direction",
@@ -262,14 +280,21 @@ func validate(c Card, in contract.Input, prior Prior, scope memory.Scope, explic
 	if c.Explore && c.Kind != Open && c.MissingClarification == "" {
 		c.MissingClarification = "请确认要查的客户端和服务全名。"
 	}
-	historyOnly := c.Kind == Local && c.Granularity == "window" && c.WindowAction == "inherit" && len(c.RequiredChecks) == 0 && len(prior.Tail) > 0
+	if detectCalculationRequired(question) {
+		c.CalculationRequired = true
+	}
+	hasPrior := len(prior.Tail) > 0 || len(prior.Paths) > 0 || prior.Interrupted != nil
+	if c.Kind == Local && c.CalculationRequired && len(c.RequiredChecks) == 0 {
+		c.Granularity = "window"
+	}
+	historyOnly := c.Kind == Local && c.Granularity == "window" && c.WindowAction == "inherit" && len(c.RequiredChecks) == 0 && (len(prior.Tail) > 0 || (c.CalculationRequired && hasPrior))
 	if c.Kind != Open && !historyOnly && (c.Client == "" || len(c.Servers) == 0 || len(c.Metrics) == 0) && c.MissingClarification == "" {
 		c.MissingClarification = "请确认客户端、服务全名和要查看的指标。"
 	}
 	if c.Kind == Direct && c.Granularity == "window" && len(c.RequiredChecks) == 0 {
 		c.RequiredChecks = []string{"scope_value"}
 	}
-	if c.Kind != Open && c.Granularity == "minute" && len(c.RequiredChecks) == 0 {
+	if c.Kind != Open && c.Granularity == "minute" && len(c.RequiredChecks) == 0 && !c.CalculationRequired {
 		c.RequiredChecks = []string{"curve"}
 	}
 	if c.Dataset == "" && c.Client != "" {

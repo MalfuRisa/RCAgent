@@ -2,6 +2,7 @@ package web
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -107,7 +108,7 @@ func sourceCard(meta archive.Meta) contract.Object {
 func visibleSources(r engine.Report) []archive.Meta {
 	var out []archive.Meta
 	for _, item := range r.Sources {
-		if item.Status == "ok" && item.RawPath != "" {
+		if item.Status == "ok" && (item.RawPath != "" || item.StorageVersion >= memory.SourceStorageVersion) {
 			out = append(out, item)
 		}
 	}
@@ -145,13 +146,12 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, run, id string)
 			return
 		}
 	}
-	root := origin.Saved().Archive
-	path, err := memory.Original(root, s.service.PythonReference, id)
+	source, err := s.service.Memory.ReadOriginal(ctx, origin, meta, s.service.PythonReference)
 	if err != nil {
 		fail(w, 404, "无法读取这份原始回执。")
 		return
 	}
-	preview, truncated, err := readPreview(path)
+	preview, truncated, err := readPreviewBytes(source.Raw)
 	if err != nil {
 		fail(w, 404, "无法读取这份原始回执。")
 		return
@@ -174,10 +174,18 @@ func readPreview(path string) (string, bool, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false, errors.New("source is not a regular file")
 	}
-	reader := bufio.NewReader(f)
+	return readPreviewReader(f)
+}
+
+func readPreviewBytes(raw []byte) (string, bool, error) {
+	return readPreviewReader(bytes.NewReader(raw))
+}
+
+func readPreviewReader(r io.Reader) (string, bool, error) {
+	reader := bufio.NewReader(r)
 	var out strings.Builder
 	for i := 0; i <= previewLimit; i++ {
-		r, _, err := reader.ReadRune()
+		ch, _, err := reader.ReadRune()
 		if err == io.EOF {
 			break
 		}
@@ -187,7 +195,7 @@ func readPreview(path string) (string, bool, error) {
 		if i == previewLimit {
 			return out.String(), true, nil
 		}
-		out.WriteRune(r)
+		out.WriteRune(ch)
 	}
 	return out.String(), false, nil
 }

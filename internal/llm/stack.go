@@ -4,10 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
 )
+
+// FactView carries a program-verified consolidated fact payload and its
+// canonical FactIDs so Stack tracks visibility without string matching.
+type FactView struct {
+	FactIDs []string
+	Card    any
+}
+
+// Reconciler bridges engine-level verified facts with llm.Stack compaction.
+type Reconciler interface {
+	FactIDsInMessage(msg Message) []string
+	Consolidate() FactView
+	VerifySummary(summary string) (clean string, replaced bool)
+}
 
 // Stack keeps the frozen role prefix and complete call/receipt groups.
 // Progress is added only to the detached Request.
@@ -16,6 +31,8 @@ type Stack struct {
 	tools           []Tool
 	groups          [][]Message
 	view            [][]Message
+	viewFactIDs     [][]string
+	reconciler      Reconciler
 	progressSources SourceLookup
 }
 
@@ -54,6 +71,31 @@ func (s *Stack) Request(purpose, progress string, toolsEnabled bool) Request {
 	return Request{Messages: messages, Tools: copyTools(s.tools), ToolChoice: choice, Purpose: purpose}
 }
 
+func (s *Stack) SetReconciler(r Reconciler) {
+	s.reconciler = r
+}
+
+// VisibleFactIDs returns the set of canonical FactIDs present in the current
+// effective history view (excluding detached progress).
+func (s *Stack) VisibleFactIDs() map[string]bool {
+	visible := map[string]bool{}
+	for i, group := range s.view {
+		if i < len(s.viewFactIDs) {
+			for _, id := range s.viewFactIDs[i] {
+				visible[id] = true
+			}
+		}
+		if s.reconciler != nil {
+			for _, msg := range group {
+				for _, id := range s.reconciler.FactIDsInMessage(msg) {
+					visible[id] = true
+				}
+			}
+		}
+	}
+	return visible
+}
+
 func (s *Stack) Append(result Response, replies []Message) error {
 	if len(result.Calls) != len(replies) {
 		return errors.New("incomplete assistant/tool exchange")
@@ -72,9 +114,27 @@ func (s *Stack) Follow(text string) {
 	s.appendGroup([]Message{{Role: "user", Content: text}})
 }
 
+func (s *Stack) AppendSystemFacts(card any, factIDs []string) {
+	raw, err := contract.JSON(card)
+	if err != nil {
+		return
+	}
+	group := []Message{{Role: "user", Content: string(raw)}}
+	s.groups = append(s.groups, group)
+	s.view = append(s.view, group)
+	s.viewFactIDs = append(s.viewFactIDs, slices.Clone(factIDs))
+}
+
 func (s *Stack) appendGroup(group []Message) {
 	s.groups = append(s.groups, group)
 	s.view = append(s.view, group)
+	var ids []string
+	if s.reconciler != nil {
+		for _, msg := range group {
+			ids = append(ids, s.reconciler.FactIDsInMessage(msg)...)
+		}
+	}
+	s.viewFactIDs = append(s.viewFactIDs, ids)
 }
 
 func (s *Stack) NeedsCompaction(capacity, reserve int, last Usage) bool {
@@ -98,7 +158,7 @@ func (s *Stack) Compact(ctx context.Context, model Model, readable SourceLookup,
 	if err != nil {
 		return false, "none"
 	}
-	local := s.LocalProjection(readable)
+	local := s.LocalProjectionWithFacts(readable)
 	mode := "none"
 	if size, err := measure(&local); err == nil && size.SmallerThan(before) {
 		*s, before, mode = local, size, "source_cards"

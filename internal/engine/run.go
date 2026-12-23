@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -39,7 +38,7 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 		return r.completeReport("请确认在当前访问范围内的命名空间。", "completed", "", "program_clarification")
 	}
 	if r.card.WindowAction != "refresh" {
-		memory.MountHistory(r.archive, r.admission.History, r.scope, r.service.Config, r.service.PythonReference)
+		r.service.Memory.MountHistory(r.evidence, r.archive, r.admission.History, r.scope, r.service.Config, r.service.PythonReference)
 		r.mountInterrupted(interrupted)
 	}
 	r.tier = llm.Fast
@@ -49,6 +48,7 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 		r.count(func(c *Counts) { c.HistoryHits = len(r.result.Cards) })
 		r.emit("historical_query_hit", "system", contract.Object{"mcp_call_started": false, "cards": len(r.result.Cards)})
 		r.stack = llm.NewStack(plannerRules, r.taskContext(), plannerTools())
+		r.stack.SetReconciler(r.newRoleReconciler("planner", TaskSpec{}))
 		return r.finish()
 	}
 	if r.card.Kind == intent.Open || r.card.Kind == intent.Temporal {
@@ -59,7 +59,12 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 	}
 	r.mcp = mcp.NewRun(r.service.Config.Profile, r.scope.Window, r.service.Config.Namespaces, r.service.transports(), r.service.tools)
 	r.stack = llm.NewStack(plannerRules, r.taskContext(), plannerTools())
-	if err = r.mcp.Open(r.evidence); err != nil {
+	r.stack.SetReconciler(r.newRoleReconciler("planner", TaskSpec{}))
+	if r.card.CalculationRequired && r.localDataReady() {
+		r.plan()
+		return r.finish()
+	}
+	if err = r.ensureMCPOpen(); err != nil {
 		r.limits = append(r.limits, "当前运行没有可用的监控工具。")
 		r.emit("mcp_discovery_failed", "system", contract.Object{"error": err.Error()})
 		return r.finish()
@@ -67,7 +72,7 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 	if r.card.Kind == intent.Direct && r.card.Granularity == "window" && (r.service.Config.Profile == "business" || r.service.Config.Profile == "integrated") {
 		r.tryDirect()
 		r.updateEvidence()
-		if r.ready() {
+		if r.ready() && !r.needsCalculation() {
 			return r.finish()
 		}
 	}
@@ -75,12 +80,40 @@ func (r *investigation) run() (Delivery, memory.Saved) {
 	return r.finish()
 }
 
-func (r *investigation) localReady() bool {
+func (r *investigation) ensureMCPOpen() error {
+	if r == nil || r.mcp == nil {
+		return errors.New("当前运行没有可用的监控工具。")
+	}
+	r.mcpMu.Lock()
+	defer r.mcpMu.Unlock()
+	if r.mcpOpened {
+		return r.mcpOpenErr
+	}
+	r.mcpOpenErr = r.mcp.Open(r.evidence)
+	r.mcpOpened = true
+	return r.mcpOpenErr
+}
+
+func (r *investigation) needsCalculation() bool {
+	if !r.card.CalculationRequired {
+		return false
+	}
+	r.mu.Lock()
+	done := r.calcBlockReason != "" || r.calculationComplete()
+	r.mu.Unlock()
+	return !done
+}
+
+func (r *investigation) localDataReady() bool {
 	if r.card.Kind == intent.Local && r.card.Granularity == "window" && r.card.WindowAction == "inherit" &&
 		len(r.card.RequiredChecks) == 0 && len(r.archive.Index()) > 0 {
 		return true
 	}
 	return r.card.Kind != intent.Open && r.ready()
+}
+
+func (r *investigation) localReady() bool {
+	return r.localDataReady() && !r.needsCalculation()
 }
 func (r *investigation) ready() bool {
 	return len(r.result.Cards) > 0 && len(r.result.Missing) == 0 && len(r.result.Conflicts) == 0
@@ -149,9 +182,9 @@ func (r *investigation) finish() (Delivery, memory.Saved) {
 	if draft == "" {
 		source = "program_partial"
 		draft = "调查已结束。"
-		if len(r.result.Cards) > 0 {
+		if len(r.result.Cards) > 0 || len(r.calcCards()) > 0 {
 			source = "program_verified"
-			draft = "已从归档监控原文核实下列样本。"
+			draft = "已从归档监控原文核实下列样本与计算结果。"
 		} else if len(r.archive.Index()) > 0 {
 			draft = "本轮已保存工具原文，可按来源回读。当前证据不足以确认请求的监控数值。"
 		} else {
@@ -200,9 +233,13 @@ func (r *investigation) taskContext() string {
 	return string(payload)
 }
 func (r *investigation) closeoutContext() string {
-	data, _ := contract.JSON(contract.Object{"evidence": r.result, "archived_facts": r.facts(), "limitations": r.limits,
-		"stage": "final", "root_cause_status": "unresolved"})
-	return "按用户语言直接交付正文。程序会独立展示核实卡片。只能引用提供的原文时间、单位、范围与数据，说明可确认的观察和待补证的问题。没有足够证据时明确根因未确认。避免重复列出卡片和自报执行过程。\n" + string(data)
+	payload := contract.Object{"evidence": r.result, "archived_facts": r.facts(), "limitations": r.limits,
+		"stage": "final", "root_cause_status": "unresolved"}
+	if cards := r.calcCards(); len(cards) > 0 {
+		payload["calculation_cards"] = cards
+	}
+	data, _ := contract.JSON(payload)
+	return "按用户语言直接交付正文。程序会独立展示核实卡片与计算结果卡片。只能引用提供的原文时间、单位、范围与数据，说明可确认的观察和待补证的问题。没有足够证据时明确根因未确认。避免重复列出卡片和自报执行过程。\n" + string(data)
 }
 func (r *investigation) facts() []contract.Object {
 	all := r.archive.All()
@@ -239,12 +276,8 @@ func (r *investigation) history() intent.Prior {
 			if ref.Meta.Status != "ok" || !memory.RouteMatches(ref.Meta, r.service.Config) {
 				continue
 			}
-			path, err := memory.Original(saved.Archive, r.service.PythonReference, ref.ID)
+			source, err := r.service.Memory.ReadOriginal(r.evidence, row, ref.Meta, r.service.PythonReference)
 			if err != nil {
-				continue
-			}
-			data, err := os.ReadFile(path)
-			if err != nil || archive.Hash(data) != ref.Hash {
 				continue
 			}
 			for _, v := range []string{contract.String(ref.Meta.Arguments["server"]), contract.String(ref.Meta.Arguments["client"])} {
@@ -252,6 +285,7 @@ func (r *investigation) history() intent.Prior {
 					prior.Paths = append(prior.Paths, v)
 				}
 			}
+			_ = source
 		}
 	}
 	for _, row := range rows[max(0, len(rows)-4):] {

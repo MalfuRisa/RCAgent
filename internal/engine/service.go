@@ -154,15 +154,14 @@ func (s *Service) Execute(parent context.Context, ad memory.Admission, input con
 		return res, err
 	}
 	result, saved := r.run()
-	if r.mcp != nil {
+	r.flights.wait()
+	if r.mcp != nil && r.mcpOpened {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(live), 500*time.Millisecond)
 		_ = r.mcp.Close(closeCtx)
 		cancel()
 	}
 	res = result
-	if err = r.persist(&res, saved); err != nil {
-		return res, err
-	}
+	res.Report.Elapsed = time.Since(r.started).Seconds()
 	delivery, err := a.Redact.JSON(res)
 	if err != nil {
 		return res, err
@@ -179,6 +178,9 @@ func (s *Service) Execute(parent context.Context, ad memory.Admission, input con
 		return res, errors.New("turn lease expired before delivery")
 	}
 	finished = true
+	if expErr := r.persist(&res, saved); expErr != nil {
+		r.emit("delivery_export_failed", "system", contract.Object{"error": expErr.Error()})
+	}
 	err = contract.Decode(delivery, &res)
 	return res, err
 }
@@ -229,6 +231,15 @@ type investigation struct {
 	tasks                   []TaskResult
 	cache                   map[string]archive.Source
 	recovered               map[recoveryQuery]archive.Source
+	flights                 *queryCoordinator
+	readFacts               []VerifiedFact
+	calculations            map[string]archive.CalcResult
+	calcOrder               []string
+	calcBlockReason         string
+	workerCancels           map[string]context.CancelFunc
+	mcpMu                   sync.Mutex
+	mcpOpened               bool
+	mcpOpenErr              error
 	contextRecoveries       atomic.Int32
 	contextExhausted        atomic.Bool
 	plannerContextStopped   bool

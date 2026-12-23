@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/MalfuRisa/RCAgent-Go/internal/archive"
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
 	"github.com/MalfuRisa/RCAgent-Go/internal/llm"
+	"github.com/MalfuRisa/RCAgent-Go/internal/memory"
 )
 
 func TestInterruptedReceiptAcrossProcessRestart(t *testing.T) {
@@ -114,8 +116,7 @@ func testInterruptedCLI(t *testing.T, binary, scenario string) {
 	}
 	defer db.Close()
 	committed := waitCommittedSource(t, ctx, db)
-	firstRaw := filepath.Join(root, "interrupted", "sources", committed.sourceID+".json")
-	assertCommittedOriginal(t, committed, firstRaw)
+	assertCommittedOriginal(t, db, committed)
 	if err = old.Process.Kill(); err != nil {
 		t.Fatalf("forcing old CLI process to exit: %v", err)
 	}
@@ -128,11 +129,8 @@ func testInterruptedCLI(t *testing.T, binary, scenario string) {
 
 	next := contract.Input{"incident_text": "继续", "incident_id": committed.incidentID, "message_id": "new-message"}
 	if scenario == "bad_hash" {
-		raw, err := os.ReadFile(firstRaw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(firstRaw, append(raw, '\n'), 0600); err != nil {
+		if _, err = db.ExecContext(ctx, "UPDATE run_source_bodies SET body=? WHERE run_id=? AND source_id=?",
+			[]byte(`{"tampered":true}`), committed.runID, committed.sourceID); err != nil {
 			t.Fatal(err)
 		}
 		next = continuedExplicitScope(oldInput, committed.incidentID)
@@ -236,10 +234,11 @@ func waitCommittedSource(t *testing.T, ctx context.Context, db *sql.DB) testComm
 	}
 }
 
-func assertCommittedOriginal(t *testing.T, committed testCommit, path string) {
+func assertCommittedOriginal(t *testing.T, db *sql.DB, committed testCommit) {
 	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil || archive.Hash(raw) != committed.meta.Hash ||
+	var body []byte
+	err := db.QueryRow("SELECT body FROM run_source_bodies WHERE run_id=? AND source_id=?", committed.runID, committed.sourceID).Scan(&body)
+	if err != nil || archive.Hash(body) != committed.meta.Hash ||
 		committed.meta.ID != committed.sourceID || committed.meta.Arguments["server"] != "frontend" {
 		t.Fatalf("committed A did not have its complete original: %+v %v", committed, err)
 	}
@@ -304,7 +303,7 @@ func verifyRestart(t *testing.T, ctx context.Context, db *sql.DB, f *interrupted
 	}
 	originalA := ""
 	for _, card := range d.Report.VerifiedEvidenceCards {
-		assertOriginalCard(t, card, append(d.Report.Sources, d.Report.Historical...))
+		assertCommittedCard(t, db, d.RunID, card, append(d.Report.Sources, d.Report.Historical...))
 		if card.Server == "frontend" {
 			originalA = card.SourceID
 		}
@@ -322,6 +321,37 @@ func verifyRestart(t *testing.T, ctx context.Context, db *sql.DB, f *interrupted
 			t.Fatalf("bad candidate entered the delivered evidence: A=%s B calls=%d report=%s", originalA, f.b.Load(), d.Report.Body)
 		}
 	}
+}
+
+func assertCommittedCard(t *testing.T, db *sql.DB, currentRun string, card archive.EvidenceCard, sources []archive.Meta) {
+	t.Helper()
+	for _, source := range sources {
+		if source.ID != card.SourceID {
+			continue
+		}
+		var raw []byte
+		var err error
+		if source.RawPath != "" {
+			raw, err = os.ReadFile(source.RawPath)
+		} else if source.StorageVersion >= memory.SourceStorageVersion {
+			runID := contract.String(source.Origin["run_id"])
+			if runID == "" {
+				runID = currentRun
+			}
+			err = db.QueryRow("SELECT body FROM run_source_bodies WHERE run_id=? AND source_id=?", runID, source.ID).Scan(&raw)
+		} else {
+			t.Fatalf("legacy source %s missing raw_path", source.ID)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := archive.Pointer(raw, card.Pointer)
+		if err != nil || archive.Hash(raw) != source.Hash || string(value) != fmt.Sprint(card.Value) {
+			t.Fatalf("original evidence does not match card %+v: %s, %v", card, value, err)
+		}
+		return
+	}
+	t.Fatalf("original %s not included in the report", card.SourceID)
 }
 
 func verifyReusedSource(t *testing.T, f *interruptedFixture, d Delivery, old testCommit, originalA string, events []byte) {

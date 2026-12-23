@@ -35,15 +35,42 @@ type InterruptedReceipt struct {
 	Archive  string
 	Meta     archive.Meta
 	Invalid  error
+	store    *Store
 }
 
 // CommitReceipt registers an original after the archive has published its
 // bytes. The existing turn is the source of truth for ownership and lease.
 func (s *Store) CommitReceipt(ctx context.Context, turn Turn, frame ReceiptFrame, root string, meta archive.Meta) error {
+	if err := validReceipt(frame, root, meta); err != nil {
+		return err
+	}
+	return s.transaction(ctx, func(conn *sql.Conn) error {
+		if err := activeLease(ctx, conn, turn); err != nil {
+			return err
+		}
+		return insertReceipt(ctx, conn, turn.RunID, frame, root, meta)
+	})
+}
+
+func validReceipt(frame ReceiptFrame, root string, meta archive.Meta) error {
 	if !frame.Scope.Window.Valid() || !archive.ValidSourceID(meta.ID) || meta.Status != "ok" || meta.Origin != nil ||
-		meta.Hash == "" || !filepath.IsAbs(root) || filepath.Clean(meta.RawPath) != filepath.Join(root, "sources", meta.ID+".json") {
+		meta.Hash == "" || !filepath.IsAbs(root) {
 		return errors.New("invalid successful source receipt")
 	}
+	expectedPath := filepath.Join(root, "sources", meta.ID+".json")
+	if meta.StorageVersion < SourceStorageVersion {
+		if filepath.Clean(meta.RawPath) != expectedPath {
+			return errors.New("invalid successful source receipt")
+		}
+		return nil
+	}
+	if meta.RawPath != "" && filepath.Clean(meta.RawPath) != expectedPath {
+		return errors.New("invalid successful source receipt")
+	}
+	return nil
+}
+
+func insertReceipt(ctx context.Context, conn *sql.Conn, run string, frame ReceiptFrame, root string, meta archive.Meta) error {
 	encodedFrame, err := contract.JSON(frame)
 	if err != nil {
 		return err
@@ -52,22 +79,10 @@ func (s *Store) CommitReceipt(ctx context.Context, turn Turn, frame ReceiptFrame
 	if err != nil {
 		return err
 	}
-	return s.transaction(ctx, func(conn *sql.Conn) error {
-		var active int
-		err := conn.QueryRowContext(ctx, `SELECT 1 FROM incident_turns
-			WHERE run_id=? AND incident_id=? AND owner=? AND seq=? AND status='running' AND lease_until>?`,
-			turn.RunID, turn.IncidentID, turn.Owner, turn.Seq, unixNow()).Scan(&active)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrReceiptLease
-		}
-		if err != nil {
-			return err
-		}
-		_, err = conn.ExecContext(ctx, `INSERT INTO incident_source_receipts (run_id,source_id,frame,archive,metadata)
-			VALUES (?,?,?,?,?) ON CONFLICT (run_id,source_id) DO NOTHING`,
-			turn.RunID, meta.ID, string(encodedFrame), root, string(encodedMeta))
-		return err
-	})
+	_, err = conn.ExecContext(ctx, `INSERT INTO incident_source_receipts (run_id,source_id,frame,archive,metadata)
+		VALUES (?,?,?,?,?) ON CONFLICT (run_id,source_id) DO NOTHING`,
+		run, meta.ID, string(encodedFrame), root, string(encodedMeta))
+	return err
 }
 
 func (s *Store) InterruptedReceipts(ctx context.Context, current Turn) ([]InterruptedReceipt, error) {
@@ -75,17 +90,11 @@ func (s *Store) InterruptedReceipts(ctx context.Context, current Turn) ([]Interr
 		return nil, nil
 	}
 	if s.readonly {
-		var present int
-		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_schema
-			WHERE type='table' AND name='incident_source_receipts'`).Scan(&present)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		if err != nil {
+		if present, err := s.hasTable(ctx, "incident_source_receipts"); err != nil || !present {
 			return nil, err
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT t.run_id, t.seq, t.message_id, r.source_id, r.frame, r.archive, r.metadata
+	rows, err := s.read.QueryContext(ctx, `SELECT t.run_id, t.seq, t.message_id, r.source_id, r.frame, r.archive, r.metadata
 		FROM incident_turns t JOIN incident_source_receipts r ON r.run_id=t.run_id
 		WHERE t.incident_id=? AND t.owner=? AND t.seq<? AND t.status='interrupted'
 		ORDER BY t.seq DESC, r.source_id`, current.IncidentID, current.Owner, current.Seq)
@@ -95,7 +104,7 @@ func (s *Store) InterruptedReceipts(ctx context.Context, current Turn) ([]Interr
 	defer rows.Close()
 	var receipts []InterruptedReceipt
 	for rows.Next() {
-		item := InterruptedReceipt{Turn: Turn{IncidentID: current.IncidentID, Owner: current.Owner}}
+		item := InterruptedReceipt{Turn: Turn{IncidentID: current.IncidentID, Owner: current.Owner}, store: s}
 		var frame, meta string
 		if err = rows.Scan(&item.Turn.RunID, &item.Turn.Seq, &item.Turn.MessageID, &item.SourceID, &frame, &item.Archive, &meta); err != nil {
 			return receipts, err
@@ -118,16 +127,23 @@ func (r InterruptedReceipt) Original() (archive.Source, error) {
 	}
 	root := filepath.Clean(nativePath(r.Archive))
 	if !archive.ValidSourceID(r.SourceID) || r.Meta.ID != r.SourceID || r.Meta.Status != "ok" || r.Meta.Origin != nil ||
-		r.Meta.Hash == "" || !r.Frame.Scope.Window.Valid() ||
-		filepath.Clean(nativePath(r.Meta.RawPath)) != filepath.Join(root, "sources", r.SourceID+".json") {
+		r.Meta.Hash == "" || !r.Frame.Scope.Window.Valid() {
+		return archive.Source{}, errors.New("source identity, path or scope disagrees with the committed receipt")
+	}
+	expectedPath := filepath.Join(root, "sources", r.SourceID+".json")
+	if r.Meta.StorageVersion < SourceStorageVersion {
+		if filepath.Clean(nativePath(r.Meta.RawPath)) != expectedPath {
+			return archive.Source{}, errors.New("source identity, path or scope disagrees with the committed receipt")
+		}
+	} else if r.Meta.RawPath != "" && filepath.Clean(nativePath(r.Meta.RawPath)) != expectedPath {
 		return archive.Source{}, errors.New("source identity, path or scope disagrees with the committed receipt")
 	}
 	ref := Reference{ID: r.SourceID, Meta: r.Meta, Hash: r.Meta.Hash}
-	source, err := readReference(ref, r.Turn, r.Archive, "")
+	source, err := r.store.readReference(context.Background(), ref, r.Turn, r.Archive, "")
 	if err != nil {
 		return archive.Source{}, err
 	}
-	if archive.Hash(source.Raw) != ref.Hash || !json.Valid(source.Raw) {
+	if !json.Valid(source.Raw) {
 		return archive.Source{}, ErrOriginalHash
 	}
 	source.Origin["interrupted"] = true

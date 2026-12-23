@@ -148,11 +148,16 @@ func verifyRetryWire(t *testing.T, original, retry []byte, sourceID string) {
 	t.Helper()
 	var before, after llm.Request
 	if contract.Decode(original, &before) != nil || contract.Decode(retry, &after) != nil ||
-		len(after.Messages) != len(before.Messages) || after.Messages[0].Content != before.Messages[0].Content ||
+		len(after.Messages) != len(before.Messages)+1 || len(before.Messages) < 2 || after.Messages[0].Content != before.Messages[0].Content ||
 		after.Messages[1].Content != before.Messages[1].Content || after.Model != before.Model ||
 		after.ToolChoice != before.ToolChoice || !equalToolDefinitions(before.Tools, after.Tools) {
 		t.Fatal("retry changed the fixed role, target, or tool contract")
 	}
+	var table contract.Object
+	if contract.Decode([]byte(after.Messages[2].Content), &table) != nil || table["kind"] != "程序核实事实表" || len(contract.List(table["verified_facts"])) == 0 || !bytes.Contains([]byte(after.Messages[2].Content), []byte(sourceID)) {
+		t.Fatal("missing verified facts in overflow retry")
+	}
+	after.Messages = append(after.Messages[:2], after.Messages[3:]...)
 	for i, message := range after.Messages {
 		if message.Role != before.Messages[i].Role || message.ToolCallID != before.Messages[i].ToolCallID ||
 			(len(message.Calls) > 0 && message.Calls[0] != before.Messages[i].Calls[0]) {
@@ -239,7 +244,7 @@ func TestContextRecoveryUsesStrongSummary(t *testing.T) {
 			})
 			r := investigation{service: &Service{Config: cfg, model: model}, archive: a, evidence: ctx}
 			original := stack.Request("planner", progress, true)
-			answer, err := r.completeEvidenceStep(llm.Fast, stack, "planner", progress, "", "partial.md")
+			answer, err := r.completeEvidenceStep(r.evidence, llm.Fast, stack, "planner", progress, "", "partial.md")
 			if !slices.Equal(tiers, tc.want) {
 				t.Fatalf("model calls %v, want %v", tiers, tc.want)
 			}

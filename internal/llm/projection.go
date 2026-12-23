@@ -18,6 +18,90 @@ func (s Stack) LocalProjection(readable SourceLookup) Stack {
 	return s
 }
 
+// LocalProjectionWithFacts trims long tool replies and reconciles the
+// consolidated verified-facts card when a reconciler is configured.
+func (s Stack) LocalProjectionWithFacts(readable SourceLookup) Stack {
+	s.view, _ = trimGroups(s.view, len(s.view), readable)
+	s.progressSources = readable
+	if s.reconciler == nil {
+		return s
+	}
+	consolidated := s.reconciler.Consolidate()
+	if len(consolidated.FactIDs) == 0 {
+		return s
+	}
+	// If an existing summary navigation card is already in view, update its
+	// verified_facts field in-place without dropping its process summary.
+	var kept [][]Message
+	var keptIDs [][]string
+	updatedSummary := false
+	for i, group := range s.view {
+		kind := consolidatedKind(group)
+		if kind == "程序核实事实表" {
+			continue
+		}
+		if kind == "旧轮摘要，仅供导航" && !updatedSummary {
+			if updated, ok := updateSummaryCardFacts(group[0].Content, consolidated.Card); ok {
+				updatedSummary = true
+				kept = append(kept, []Message{{Role: "user", Content: updated}})
+				keptIDs = append(keptIDs, slices.Clone(consolidated.FactIDs))
+				continue
+			}
+		}
+		kept = append(kept, group)
+		if i < len(s.viewFactIDs) {
+			keptIDs = append(keptIDs, s.viewFactIDs[i])
+		} else {
+			keptIDs = append(keptIDs, nil)
+		}
+	}
+	if updatedSummary {
+		s.view = kept
+		s.viewFactIDs = keptIDs
+		return s
+	}
+	raw, err := contract.JSON(consolidated.Card)
+	if err != nil {
+		return s
+	}
+	factGroup := []Message{{Role: "user", Content: string(raw)}}
+	if len(kept) > 1 {
+		cut := len(kept) - 1
+		s.view = append(slices.Clone(kept[:cut]), factGroup)
+		s.view = append(s.view, kept[cut:]...)
+		s.viewFactIDs = append(slices.Clone(keptIDs[:cut]), slices.Clone(consolidated.FactIDs))
+		s.viewFactIDs = append(s.viewFactIDs, keptIDs[cut:]...)
+	} else {
+		s.view = append([][]Message{factGroup}, kept...)
+		s.viewFactIDs = append([][]string{slices.Clone(consolidated.FactIDs)}, keptIDs...)
+	}
+	return s
+}
+
+func consolidatedKind(group []Message) string {
+	if len(group) != 1 || group[0].Role != "user" {
+		return ""
+	}
+	var obj contract.Object
+	if contract.Decode([]byte(group[0].Content), &obj) != nil {
+		return ""
+	}
+	return contract.String(obj["kind"])
+}
+
+func updateSummaryCardFacts(content string, card any) (string, bool) {
+	var obj contract.Object
+	if contract.Decode([]byte(content), &obj) != nil {
+		return "", false
+	}
+	obj["verified_facts"] = card
+	encoded, err := contract.JSON(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
 func trimGroups(groups [][]Message, end int, readable SourceLookup) ([][]Message, bool) {
 	if readable == nil {
 		return groups, false

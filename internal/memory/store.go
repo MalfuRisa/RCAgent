@@ -26,8 +26,12 @@ CREATE INDEX IF NOT EXISTS incident_first_message
     ON incident_turns(owner, message_id) WHERE seq=1;
 `
 
+// Store keeps one writer connection so transactions queue inside the process
+// instead of contending for SQLite's single WAL writer lock. Reads use a
+// separate pool and see every committed write.
 type Store struct {
 	db       *sql.DB
+	read     *sql.DB
 	readonly bool
 }
 type Turn struct {
@@ -57,39 +61,84 @@ func Open(ctx context.Context, path string, readonly bool) (*Store, error) {
 	} else if _, err = os.Stat(abs); err != nil {
 		return nil, err
 	}
+	if readonly {
+		// An active database may still have committed pages in its WAL, so the
+		// static-file immutable flag is not used.
+		db, err := openPool(ctx, abs, 8, "mode", "ro")
+		if err != nil {
+			return nil, err
+		}
+		return &Store{db: db, read: db, readonly: true}, nil
+	}
+	writer, err := openPool(ctx, abs, 1, "", "")
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: writer, read: writer}
+	if err = s.enableWAL(ctx); err == nil {
+		err = s.transaction(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, schema+receiptSchema+sourceSchema+taskSchema)
+			return err
+		})
+	}
+	if err == nil {
+		s.read, err = openPool(ctx, abs, 8, "mode", "ro")
+	}
+	if err != nil {
+		writer.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func openPool(ctx context.Context, abs string, conns int, key, value string) (*sql.DB, error) {
 	p := filepath.ToSlash(abs)
 	if filepath.VolumeName(abs) != "" && !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
 	q := url.Values{"_pragma": {"foreign_keys(1)", "busy_timeout(10000)"}}
-	if readonly {
-		q.Set("mode", "ro")
-		q.Set("immutable", "1")
+	if key != "" {
+		q.Set(key, value)
 	}
 	u := url.URL{Scheme: "file", Path: p, RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(8)
-	s := &Store{db: db, readonly: readonly}
+	db.SetMaxOpenConns(conns)
 	if err = db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if !readonly {
-		err = s.transaction(ctx, func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, schema+receiptSchema)
-			return err
-		})
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
-	return s, nil
+	return db, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
+
+// enableWAL switches a writable database to WAL and verifies the result.
+func (s *Store) enableWAL(ctx context.Context) error {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return err
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return errors.New("SQLite WAL mode is unavailable: " + mode)
+	}
+	return nil
+}
+
+// JournalMode reports the active journal mode for diagnostics and checks.
+func (s *Store) JournalMode(ctx context.Context) (string, error) {
+	var mode string
+	err := s.read.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode)
+	return mode, err
+}
+
+func (s *Store) Close() error {
+	var err error
+	if s.read != s.db {
+		err = s.read.Close()
+	}
+	return errors.Join(err, s.db.Close())
+}
 
 func (s *Store) transaction(ctx context.Context, fn func(*sql.Conn) error) error {
 	conn, err := s.db.Conn(ctx)
@@ -159,12 +208,12 @@ func queryTurns(ctx context.Context, q queryer, where string, args ...any) ([]Tu
 }
 func (s *Store) History(ctx context.Context, owner, incident string) ([]Turn, error) {
 	if incident != "" {
-		return queryTurns(ctx, s.db, "WHERE owner=? AND incident_id=? ORDER BY seq", owner, incident)
+		return queryTurns(ctx, s.read, "WHERE owner=? AND incident_id=? ORDER BY seq", owner, incident)
 	}
-	return queryTurns(ctx, s.db, "WHERE owner=? ORDER BY rowid", owner)
+	return queryTurns(ctx, s.read, "WHERE owner=? ORDER BY rowid", owner)
 }
 func (s *Store) GetRun(ctx context.Context, owner, run string) (Turn, error) {
-	return scan(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM incident_turns WHERE owner=? AND run_id=?", owner, run))
+	return scan(s.read.QueryRowContext(ctx, "SELECT "+columns+" FROM incident_turns WHERE owner=? AND run_id=?", owner, run))
 }
 
 func (s *Store) update(ctx context.Context, sqlText string, args ...any) (bool, error) {

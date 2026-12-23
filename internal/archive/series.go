@@ -43,8 +43,23 @@ type Series struct {
 	SeriesScope
 	Path
 	SourceID string           `json:"source_id"`
+	Pointer  string           `json:"pointer,omitempty"`
 	Samples  map[int64]Sample `json:"-"`
 	Coverage contract.Object  `json:"coverage"`
+}
+
+// SeriesFact summarizes one verified numeric series or panel metric extracted
+// from an archived source. Sources without series yield zero facts.
+type SeriesFact struct {
+	Client   string          `json:"client"`
+	Server   string          `json:"server"`
+	Metric   string          `json:"metric"`
+	Unit     string          `json:"unit"`
+	Window   contract.Window `json:"window"`
+	Step     int64           `json:"step_seconds"`
+	Pointer  string          `json:"pointer"`
+	Samples  int             `json:"samples"`
+	Coverage contract.Object `json:"coverage,omitempty"`
 }
 
 type EvidenceCard struct {
@@ -191,9 +206,45 @@ func HistorySeries(s Source) []Series {
 		}
 		pointer := fmt.Sprintf("%s/charts/%d/series/0/points", dataPointer, index)
 		points := parsePoints(contract.List(contract.Map(lines[0])["points"]), pointer, scope)
-		results = append(results, Series{scope, path, s.ID, points, contract.Map(meta["coverage"])})
+		results = append(results, Series{scope, path, s.ID, pointer, points, contract.Map(meta["coverage"])})
 	}
 	return results
+}
+
+// ExtractFacts extracts verified numeric facts outside database transactions.
+// Index-only sources return an empty slice.
+func ExtractFacts(s Source) []SeriesFact {
+	if s.Status != "ok" || s.Family != "business" {
+		return nil
+	}
+	var facts []SeriesFact
+	for _, series := range HistorySeries(s) {
+		facts = append(facts, SeriesFact{
+			Client: series.Client, Server: series.Server, Metric: series.Metric, Unit: series.Unit,
+			Window: series.Window, Step: series.Step, Pointer: series.Pointer,
+			Samples: len(series.In(series.Window)), Coverage: series.Coverage,
+		})
+	}
+	if s.Tool == "insights_query_metrics" {
+		w := window(s.Arguments["time"])
+		if w.Valid() {
+			clients := []string{}
+			for _, raw := range contract.List(s.Arguments["plans"]) {
+				if p, ok := Endpoints(contract.Map(raw)["filters"]); ok && p.Client != "" && !slices.Contains(clients, p.Client) {
+					clients = append(clients, p.Client)
+				}
+			}
+			for _, client := range clients {
+				for _, card := range WindowMetrics(s, w, Path{Client: client}) {
+					facts = append(facts, SeriesFact{
+						Client: card.Client, Server: card.Server, Metric: card.Metric, Unit: card.Unit,
+						Window: card.Window, Pointer: card.Pointer, Samples: 1, Coverage: card.Coverage,
+					})
+				}
+			}
+		}
+	}
+	return facts
 }
 
 func parsePoints(raw []any, pointer string, scope SeriesScope) map[int64]Sample {

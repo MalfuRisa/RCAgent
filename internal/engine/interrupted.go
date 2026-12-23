@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MalfuRisa/RCAgent-Go/internal/archive"
 	"github.com/MalfuRisa/RCAgent-Go/internal/contract"
@@ -16,38 +17,63 @@ import (
 	"github.com/MalfuRisa/RCAgent-Go/internal/memory"
 )
 
-func (r *investigation) commitReceipt(ctx context.Context, role string, source archive.Source) {
+func (r *investigation) storeAndCommitSource(ctx context.Context, role string, meta archive.Meta, raw json.RawMessage) (archive.Source, error) {
+	if r.service == nil || r.service.Memory == nil {
+		source, err := r.archive.Store(meta, raw)
+		if err != nil {
+			return source, err
+		}
+		return source, nil
+	}
+	meta.StorageVersion = memory.SourceStorageVersion
+	prepared, err := r.archive.Prepare(meta, raw)
+	if err != nil {
+		return archive.Source{}, err
+	}
+	facts := archive.ExtractFacts(prepared)
+	frame, frameErr := r.receiptFrame(prepared)
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err = r.service.Memory.CommitSource(commitCtx, r.admission.Turn, memory.SourceRecord{
+		Meta: prepared.Meta, Raw: prepared.Raw, Facts: facts, Receipt: frame, Root: r.archive.Root,
+	})
+	if err != nil {
+		return archive.Source{}, err
+	}
+	published := r.archive.Publish(prepared)
+	if frameErr != nil {
+		r.emit("source_recovery_commit_failed", role, contract.Object{"source_id": published.ID, "tool": published.Tool, "query_id": published.QueryID, "error": frameErr.Error()})
+	} else if frame != nil {
+		r.emit("source_recovery_committed", role, contract.Object{"source_id": published.ID, "tool": published.Tool, "query_id": published.QueryID})
+	}
+	if path, expErr := r.archive.ExportOriginal(published); expErr != nil {
+		r.emit("source_export_failed", role, contract.Object{"source_id": published.ID, "error": expErr.Error()})
+	} else {
+		published = r.archive.SetExportPath(published.ID, path)
+	}
+	return published, nil
+}
+
+func (r *investigation) receiptFrame(source archive.Source) (*memory.ReceiptFrame, error) {
 	w := recoveryWindow(source.Arguments)
 	confirmed := intent.Card{Client: r.card.Client, Dataset: r.card.Dataset, Granularity: "window", Kind: intent.Open}
 	if source.QueryID == "" || !r.scope.Window.Contains(w) || !r.receiptRoute(source.Meta) ||
 		!matchesReceipt(source, confirmed, w) {
-		return
+		return nil, nil
 	}
-	err := r.recordReceipt(ctx, source.Meta)
-	event := contract.Object{"source_id": source.ID, "tool": source.Tool, "query_id": source.QueryID}
-	if err != nil {
-		event["error"] = err.Error()
-		r.emit("source_recovery_commit_failed", role, event)
-		return
-	}
-	r.emit("source_recovery_committed", role, event)
-}
-
-func (r *investigation) recordReceipt(ctx context.Context, meta archive.Meta) error {
 	card, err := r.archive.Redact.JSON(r.card)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	frame := memory.ReceiptFrame{Scope: r.scope, Intent: json.RawMessage(card)}
-	// Scope values and the task card use the same redactor as the original.
 	body, err := r.archive.Redact.JSON(frame)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = contract.Decode(body, &frame); err != nil {
-		return err
+		return nil, err
 	}
-	return r.service.Memory.CommitReceipt(ctx, r.admission.Turn, frame, r.archive.Root, meta)
+	return &frame, nil
 }
 
 func (r *investigation) interruptedReceipts() []memory.InterruptedReceipt {

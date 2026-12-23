@@ -24,7 +24,7 @@ type approved struct {
 func (r *investigation) plan() {
 	consecutive := 0
 	for round := 0; round < plannerLimit && r.evidence.Err() == nil; round++ {
-		response, err := r.completeEvidenceStep(r.tier, r.stack, "planner", r.progress(), "", "planner-partial.md")
+		response, err := r.completeEvidenceStep(r.evidence, r.tier, r.stack, "planner", r.progress(), "", "planner-partial.md")
 		if err != nil {
 			if response.Text != "" {
 				_ = r.archive.SaveText("planner-partial.md", response.Text)
@@ -37,7 +37,11 @@ func (r *investigation) plan() {
 				return
 			}
 			_ = r.stack.Append(response, nil)
-			r.stack.Follow("必答项仍有缺口。请按缺口提供合法派工或说明取证失败。")
+			if r.needsCalculation() {
+				r.stack.Follow("当前问题需要基于已归档数据进行本地计算或口径校验，请调用 calculate 完成计算或确认缺失后结案。")
+			} else {
+				r.stack.Follow("必答项仍有缺口。请按缺口提供合法派工或说明取证失败。")
+			}
 			continue
 		}
 		replies, rejections, closed := r.plannerBatch(response.Calls)
@@ -49,7 +53,7 @@ func (r *investigation) plan() {
 			return
 		}
 		r.updateEvidence()
-		if r.ready() && r.card.Kind != intent.Open {
+		if r.card.Kind != intent.Open && !r.card.CalculationRequired && r.ready() && r.canClose() {
 			return
 		}
 		if rejections > 0 {
@@ -65,11 +69,16 @@ func (r *investigation) plan() {
 				reason = "conflicting_source_values"
 			}
 			r.escalate("planner", reason)
+			rec := r.newRoleReconciler("planner", TaskSpec{})
 			r.stack = llm.NewStack(plannerRules, r.taskContext(), plannerTools())
+			r.stack.SetReconciler(rec)
+			if consolidated := rec.Consolidate(); len(consolidated.FactIDs) > 0 {
+				r.stack.AppendSystemFacts(consolidated.Card, consolidated.FactIDs)
+			}
 			consecutive = 0
 		}
 		if r.stack.NeedsCompaction(r.service.Config.ContextTokens, r.service.Config.OutputReserve, response.Usage) {
-			r.compactEvidence(r.tier, r.stack, "planner", r.progress(), "")
+			r.compactEvidence(r.evidence, r.tier, r.stack, "planner", r.progress(), "")
 		}
 	}
 	if r.evidence.Err() == nil {
@@ -90,10 +99,31 @@ func (r *investigation) progress() string {
 		slices.Sort(tools)
 		definitions[string(family)] = tools
 	}
-	payload, _ := contract.JSON(contract.Object{"stage": "plan", "tools_by_family": definitions, "checks": r.result.Checks,
-		"missing": r.result.Missing, "conflicts": r.result.Conflicts, "facts": r.facts(),
-		"known_servers": r.allowedServers(), "can_close": r.canClose(), "seed_pending": r.counts.TasksExecuted == 0 && r.counts.DirectQueries == 0})
+	prog := contract.Object{"stage": "plan", "tools_by_family": definitions, "checks": r.result.Checks,
+		"missing": r.result.Missing, "conflicts": r.result.Conflicts, "facts": r.compactFacts(r.stack),
+		"known_servers": r.allowedServers(), "can_close": r.canClose(), "seed_pending": r.seedPending()}
+	if cards := r.calcCards(); len(cards) > 0 {
+		prog["calculations"] = cards
+	}
+	if r.calcBlockReason != "" {
+		prog["calculation_blocked"] = r.calcBlockReason
+	}
+	if delta := r.deltaVerifiedFacts(r.stack, "planner", TaskSpec{}); len(delta) > 0 {
+		prog["verified_facts_delta"] = delta
+	}
+	payload, _ := contract.JSON(prog)
 	return string(payload)
+}
+func (r *investigation) seedPending() bool {
+	if r.counts.TasksExecuted == 0 && r.counts.DirectQueries == 0 {
+		return true
+	}
+	for _, s := range r.archive.Index() {
+		if s.Status == "ok" && mcp.IsData(mcp.Family(s.Family), s.Tool) {
+			return false
+		}
+	}
+	return true
 }
 func (r *investigation) plannerBatch(calls []llm.Call) ([]llm.Message, int, bool) {
 	replies := make([]contract.Object, len(calls))
@@ -102,7 +132,7 @@ func (r *investigation) plannerBatch(calls []llm.Call) ([]llm.Message, int, bool
 	rejections := 0
 	closed := false
 	budget := archive.NewReadBudget(r.service.Config.ReadChars)
-	seed := r.counts.TasksExecuted == 0 && r.counts.DirectQueries == 0
+	seed := r.seedPending()
 	for i, call := range calls {
 		name := call.Function.Name
 		args, err := arguments(call)
@@ -176,7 +206,9 @@ func (r *investigation) plannerBatch(calls []llm.Call) ([]llm.Message, int, bool
 				replies[i] = r.sendDirect(plan.direct)
 				return
 			}
-			result := r.worker(*plan.task)
+			ctx, finish := r.beginWorker(plan.task.ID)
+			defer finish()
+			result := r.worker(ctx, *plan.task)
 			results[i] = &result
 			replies[i] = result.view()
 		}()
@@ -198,7 +230,17 @@ func (r *investigation) plannerBatch(calls []llm.Call) ([]llm.Message, int, bool
 	return out, rejections, closed
 }
 func (r *investigation) canClose() bool {
+	_, requiredMissing := targetCoverageGaps(r.tasks)
+	if requiredMissing {
+		return false
+	}
+	if r.needsCalculation() {
+		return false
+	}
 	if r.ready() {
+		return true
+	}
+	if r.card.CalculationRequired && r.card.Kind == intent.Local && len(r.result.Missing) == 0 && len(r.result.Conflicts) == 0 {
 		return true
 	}
 	if r.card.Kind != intent.Open {

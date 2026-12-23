@@ -45,6 +45,7 @@ type Report struct {
 	Body                  string                 `json:"body"`
 	NarrativeBody         string                 `json:"narrative_body"`
 	VerifiedEvidenceCards []archive.EvidenceCard `json:"evidence_cards"`
+	CalculationCards      []archive.CalcCard     `json:"calculation_cards,omitempty"`
 	Limitations           []string               `json:"limitations"`
 	Sources               []archive.Meta         `json:"sources"`
 	Historical            []archive.Meta         `json:"historical_sources"`
@@ -56,22 +57,28 @@ type Report struct {
 	Intent                intent.Card            `json:"intent_card"`
 }
 type Counts struct {
-	MCPCalls        int  `json:"all_mcp_calls"`
-	BusinessCalls   int  `json:"remote_business_calls"`
-	NativeCalls     int  `json:"remote_native_calls"`
-	HistoryHits     int  `json:"historical_query_hits"`
-	DirectQueries   int  `json:"direct_queries"`
-	TasksAccepted   int  `json:"tasks_accepted"`
-	TasksExecuted   int  `json:"tasks_executed"`
-	SourcesReceived int  `json:"sources_received"`
-	Rejections      int  `json:"rejected_items"`
-	DispatchCalls   int  `json:"dispatch_calls"`
-	PlannerRounds   int  `json:"planner_model_rounds"`
-	WorkerRounds    int  `json:"worker_model_rounds"`
-	WorkerSummaries int  `json:"worker_summary_rounds"`
-	ModelRounds     int  `json:"model_rounds"`
-	FactHandoffs    int  `json:"fact_handoffs"`
-	ZeroWorker      bool `json:"zero_worker"`
+	MCPCalls           int  `json:"all_mcp_calls"`
+	BusinessCalls      int  `json:"remote_business_calls"`
+	NativeCalls        int  `json:"remote_native_calls"`
+	HistoryHits        int  `json:"historical_query_hits"`
+	DirectQueries      int  `json:"direct_queries"`
+	TasksAccepted      int  `json:"tasks_accepted"`
+	TasksExecuted      int  `json:"tasks_executed"`
+	SourcesReceived    int  `json:"sources_received"`
+	Rejections         int  `json:"rejected_items"`
+	DispatchCalls      int  `json:"dispatch_calls"`
+	PlannerRounds      int  `json:"planner_model_rounds"`
+	WorkerRounds       int  `json:"worker_model_rounds"`
+	WorkerSummaries    int  `json:"worker_summary_rounds"`
+	ModelRounds        int  `json:"model_rounds"`
+	FactHandoffs       int  `json:"fact_handoffs"`
+	ZeroWorker         bool `json:"zero_worker"`
+	EvidenceReuseTasks int  `json:"evidence_reuse_tasks,omitempty"`
+	LogicalQueries     int  `json:"logical_queries,omitempty"`
+	RunCacheHits       int  `json:"run_cache_hits,omitempty"`
+	SingleflightWaits  int  `json:"singleflight_waits,omitempty"`
+	OutboundQueries    int  `json:"outbound_queries,omitempty"`
+	PeakToolSlots      int  `json:"peak_tool_slots,omitempty"`
 }
 type ModelUsage struct {
 	Role           string    `json:"role"`
@@ -140,17 +147,45 @@ func (r *investigation) count(update func(*Counts)) {
 	update(&r.counts)
 	r.mu.Unlock()
 }
+func (r *investigation) calcCards() []archive.CalcCard {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.calcOrder) == 0 {
+		return nil
+	}
+	cards := make([]archive.CalcCard, 0, len(r.calcOrder))
+	for _, id := range r.calcOrder {
+		if res, ok := r.calculations[id]; ok {
+			cards = append(cards, res.Card())
+		}
+	}
+	return cards
+}
 func (r *investigation) completeReport(narrative, status, reason, source string) (Delivery, memory.Saved) {
 	answer := "completed"
 	evidence := "checked"
 	if status != "completed" || source == "program_partial" || (r.contextExhausted.Load() && !r.ready()) {
 		answer = "partial"
 	}
-	if len(r.result.Missing) > 0 {
+	calcCards := r.calcCards()
+	taskGaps, requiredMissing := targetCoverageGaps(r.tasks)
+	if len(r.result.Missing) > 0 || requiredMissing || len(taskGaps) > 0 || r.calcBlockReason != "" {
 		evidence = "partial"
+		if requiredMissing {
+			answer = "partial"
+		}
 	}
 	if len(r.result.Cards) == 0 {
-		evidence = "unchecked"
+		if len(calcCards) > 0 {
+			evidence = "checked"
+		} else if r.calcBlockReason != "" {
+			evidence = "partial"
+		} else {
+			evidence = "unchecked"
+		}
+	}
+	if r.needsCalculation() || r.calcBlockReason != "" {
+		answer, evidence = "partial", "partial"
 	}
 	if source == "program_clarification" {
 		evidence = "not_required"
@@ -189,25 +224,43 @@ func (r *investigation) completeReport(narrative, status, reason, source string)
 		dispatch = "blocked"
 	}
 	turn := r.admission.Turn
+	limitations := append(append(append([]string{}, r.limits...), r.result.Conflicts...), r.result.Missing...)
+	for _, g := range taskGaps {
+		if !slices.Contains(limitations, g) {
+			limitations = append(limitations, g)
+		}
+	}
+	if r.needsCalculation() {
+		limitations = append(limitations, "计算尚未完成，已取得的中间结果不能代替最终答案。")
+	}
+	if r.calcBlockReason != "" && !slices.Contains(limitations, r.calcBlockReason) {
+		limitations = append(limitations, r.calcBlockReason)
+	}
 	report := Report{Runtime: "rcagent", RunID: turn.RunID, IncidentID: turn.IncidentID, ConversationID: turn.IncidentID, MessageID: turn.MessageID,
 		TurnSeq: turn.Seq, ExecutionStatus: status, AnswerStatus: answer, AnswerSource: source, EvidenceStatus: evidence, DeliveryStatus: "delivered",
 		RootCauseStatus: "unresolved", ReviewStatus: review, ReviewMode: mode, DispatchStatus: dispatch, StopReason: reason,
 		BudgetLimited: strings.HasPrefix(reason, "budget_"), NarrativeBody: narrative, VerifiedEvidenceCards: r.result.Cards,
-		Limitations: append(append(append([]string{}, r.limits...), r.result.Conflicts...), r.result.Missing...), Sources: current, Historical: historical,
+		CalculationCards: calcCards, Limitations: limitations, Sources: current, Historical: historical,
 		TaskResults: append([]TaskResult{}, r.tasks...), Counts: r.counts, ModelRounds: append([]ModelUsage{}, r.usage...),
 		TokenUsage: sumUsage(r.usage), DraftTokenUsage: sumUsage(slices.DeleteFunc(slices.Clone(r.usage), func(v ModelUsage) bool {
 			return v.Role != "draft" && v.Role != "focused_review"
 		})), Intent: r.card}
-	report.Body = markdown(narrative, r.result.Cards, report.Limitations) + interruptionOrigins(historical)
+	report.Body = markdown(narrative, r.result.Cards, calcCards, report.Limitations) + interruptionOrigins(historical)
 	refs := []contract.Object{}
 	for _, p := range r.result.Cards {
 		refs = append(refs, contract.Object{"source_id": p.SourceID, "pointer": p.Pointer, "minute": p.Timestamp, "purpose": p.Kind})
 	}
 	frame := contract.Object{"scope": r.scope, "intent_card": r.card, "minute": r.result.Minute, "metric": first(r.card.Metrics), "mode": "path"}
+	if r.needsCalculation() || r.calcBlockReason != "" {
+		answer, evidence = "partial", "partial"
+	}
 	if source == "program_clarification" {
 		frame["clarify"] = narrative
 	}
 	pending := slices.Clone(report.Limitations)
+	if r.needsCalculation() || r.calcBlockReason != "" {
+		answer, evidence = "partial", "partial"
+	}
 	if source == "program_clarification" {
 		pending = append(pending, narrative)
 	}
@@ -230,8 +283,8 @@ func interruptionOrigins(sources []archive.Meta) string {
 	}
 	return strings.TrimRight(body.String(), "\n")
 }
-func markdown(narrative string, cards []archive.EvidenceCard, limitations []string) string {
-	if len(cards) == 0 && len(limitations) == 0 {
+func markdown(narrative string, cards []archive.EvidenceCard, calcCards []archive.CalcCard, limitations []string) string {
+	if len(cards) == 0 && len(calcCards) == 0 && len(limitations) == 0 {
 		return narrative
 	}
 	var body strings.Builder
@@ -251,6 +304,35 @@ func markdown(narrative string, cards []archive.EvidenceCard, limitations []stri
 		fmt.Fprintf(&body, "| %s | %s · %s | %s | %s | %s `%s` |\n",
 			md(path), md(p.Metric), md(p.Kind), md(at), md(strings.TrimSpace(fmt.Sprint(p.Value)+" "+p.Unit)), p.SourceID, md(p.Pointer))
 	}
+	if len(calcCards) > 0 {
+		body.WriteString("\n\n## 计算结果卡片\n\n| 编号 | 操作 | 路径与指标 | 样本数 | 结果 | 公式与口径说明 | 来源引用 |\n| --- | --- | --- | --- | --- | --- | --- |\n")
+		for _, c := range calcCards {
+			subject := c.Path.Client
+			if c.Path.Server != "" {
+				if subject != "" {
+					subject += " → " + c.Path.Server
+				} else {
+					subject = c.Path.Server
+				}
+			}
+			if c.Metric != "" {
+				if subject != "" {
+					subject += " · " + c.Metric
+				} else {
+					subject = c.Metric
+				}
+			}
+			samples := fmt.Sprintf("%d / %d", c.FilteredCount, c.RawCount)
+			val := strings.TrimSpace(c.DisplayValue + " " + c.Unit)
+			formula := c.Formula
+			if c.CoverageNote != "" {
+				formula += " (" + c.CoverageNote + ")"
+			}
+			refs := formatCalcRefs(c.References)
+			fmt.Fprintf(&body, "| %s | %s | %s | %s | %s | %s | %s |\n",
+				md(c.CalculationID), md(c.Operation), md(subject), md(samples), md(val), md(formula), md(refs))
+		}
+	}
 	if len(limitations) > 0 {
 		body.WriteString("\n\n## 证据范围与缺口\n\n")
 		for _, limitation := range limitations {
@@ -258,6 +340,26 @@ func markdown(narrative string, cards []archive.EvidenceCard, limitations []stri
 		}
 	}
 	return strings.TrimRight(body.String(), "\n")
+}
+func formatCalcRefs(refs []archive.CalcRef) string {
+	parts := make([]string, 0, len(refs))
+	for _, r := range refs {
+		switch r.Kind {
+		case "calculation":
+			parts = append(parts, r.CalculationID)
+		case "excluded_sample":
+			label := r.TimeLabel
+			if label == "" {
+				label = fmt.Sprint(r.Timestamp)
+			}
+			parts = append(parts, fmt.Sprintf("排除 %s=%v (%s `%s`)", label, r.Value, r.SourceID, r.Pointer))
+		default:
+			if r.SourceID != "" {
+				parts = append(parts, fmt.Sprintf("%s `%s`", r.SourceID, r.Pointer))
+			}
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 func md(s string) string { return strings.NewReplacer("|", "\\|", "\n", " ", "\r", " ").Replace(s) }
 func first(items []string) string {
@@ -281,7 +383,9 @@ func (r *investigation) prepareArchive(b phaseBudget) error {
 	return r.archive.Save("runtime.json", r.runtime)
 }
 func (r *investigation) persist(d *Delivery, saved memory.Saved) error {
-	d.Report.Elapsed = time.Since(r.started).Seconds()
+	if d.Report.Elapsed <= 0 {
+		d.Report.Elapsed = time.Since(r.started).Seconds()
+	}
 	r.runtime["model_rounds"] = d.Report.ModelRounds
 	files := []struct {
 		name  string
@@ -305,7 +409,7 @@ func (r *investigation) persist(d *Delivery, saved memory.Saved) error {
 	}
 	r.emit("token_usage", "system", contract.Object{"usage": d.Report.TokenUsage, "draft_usage": d.Report.DraftTokenUsage, "model_rounds": d.Report.Counts.ModelRounds})
 	r.emit("run_finished", "system", contract.Object{"status": d.ExecutionStatus, "answer_status": d.Report.AnswerStatus})
-	return r.archive.Journal.Close()
+	return nil
 }
 func merge(a, b contract.Object) contract.Object {
 	for k, v := range b {

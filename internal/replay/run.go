@@ -225,7 +225,7 @@ func runGoCase(ctx context.Context, dir, output, endpoint string, f fixture, ser
 		out.Turns = append(out.Turns, TurnResult{turn.Turn, goMetrics(d.Report, elapsed), baseline(dir, f, turn), d.Root})
 		delivery = append(delivery, d)
 	}
-	out.Checks = score(dir, f, delivery)
+	out.Checks = scorer{store: service.Memory, owner: service.Owner}.score(dir, f, delivery)
 	if misses := server.misses.Load(); misses > 0 {
 		out.Checks = append(out.Checks, Item{fmt.Sprintf("%d 未匹配录制查询", misses), false})
 	}
