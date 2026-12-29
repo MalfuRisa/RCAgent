@@ -51,11 +51,16 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, payload contract
 	}
 	if !ad.New {
 		s.mu.Unlock()
-		if ad.Status == "delivered" {
-			jsonResponse(w, 202, finished(turnView(ad.Turn), nil))
+		// Admit also returns the current lease holder for a different message.
+		if ad.MessageID != contract.String(input["message_id"]) {
+			fail(w, 409, "这项调查已有一轮正在执行。")
 			return
 		}
-		fail(w, 409, "这项调查已有一轮正在执行。")
+		view := s.jobView(ad.RunID)
+		if view == nil {
+			view = turnView(ad.Turn)
+		}
+		jsonResponse(w, http.StatusAccepted, view)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -153,7 +158,7 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request, id string) {
 		fail(w, 500, "暂时无法读取运行。")
 		return
 	}
-	jsonResponse(w, 200, finished(turnView(turn), nil))
+	jsonResponse(w, 200, turnView(turn))
 }
 func (s *Server) jobView(id string) contract.Object {
 	s.mu.Lock()

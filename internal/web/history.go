@@ -31,7 +31,14 @@ func question(turn memory.Turn) string {
 	_ = contract.Decode(turn.Input, &input)
 	return input.Question()
 }
+func running(turn memory.Turn) bool {
+	return turn.Status == "running" && turn.LeaseUntil > float64(time.Now().UnixNano())/1e9
+}
 func turnView(turn memory.Turn) contract.Object {
+	if running(turn) {
+		return (&job{runID: turn.RunID, incident: turn.IncidentID, question: question(turn),
+			progress: []string{"调查正在执行，等待结果。"}}).view()
+	}
 	var result engine.Delivery
 	if len(turn.Delivery) > 0 && contract.Decode(turn.Delivery, &result) == nil {
 		if result.Report.RunID == "" {
@@ -40,10 +47,10 @@ func turnView(turn memory.Turn) contract.Object {
 		if result.Report.IncidentID == "" {
 			result.Report.IncidentID = turn.IncidentID
 		}
-		return publicTurn(question(turn), result.Report)
+		return finished(publicTurn(question(turn), result.Report), nil)
 	}
-	return contract.Object{"run_id": turn.RunID, "incident_id": turn.IncidentID, "question": question(turn), "status": "interrupted",
-		"answer_status": "none", "body": "这次运行未完成，可以在同一调查中重新提交。", "sources": []any{}}
+	return finished(contract.Object{"run_id": turn.RunID, "incident_id": turn.IncidentID, "question": question(turn), "status": "interrupted",
+		"answer_status": "none", "body": "这次运行未完成，可以在同一调查中重新提交。", "sources": []any{}}, nil)
 }
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.service.Memory.History(r.Context(), s.service.Owner, "")
@@ -60,7 +67,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 			seen[turn.IncidentID] = true
 		}
 		card := items[turn.IncidentID]
-		card["last_run_id"], card["running"] = turn.RunID, turn.Status == "running" && turn.LeaseUntil > float64(time.Now().UnixNano())/1e9
+		card["last_run_id"], card["running"] = turn.RunID, running(turn)
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
 		id := rows[i].IncidentID
@@ -91,6 +98,7 @@ func (s *Server) getIncident(w http.ResponseWriter, r *http.Request, id string) 
 		if item == nil {
 			item = turnView(row)
 		}
+		item["message_id"] = row.MessageID
 		turns = append(turns, item)
 	}
 	jsonResponse(w, 200, contract.Object{"id": id, "title": title(question(rows[0])), "turns": turns})
